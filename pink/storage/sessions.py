@@ -74,6 +74,12 @@ def append_message(path: Path, message: dict, header: Optional[dict] = None) -> 
             os.fsync(f.fileno())
 
 
+def is_error_turn(message: Any) -> bool:
+    """True for turns recorded by ``MemoryManager.record_error``. They stay in the session file for the user's
+    chat history view, but never go back into prompts or past-session search."""
+    return isinstance(message, dict) and message.get("status") == "error"
+
+
 def has_messages(path: Path) -> bool:
     try:
         return bool(load_session(path).get("messages"))

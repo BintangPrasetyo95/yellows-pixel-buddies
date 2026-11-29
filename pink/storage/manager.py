@@ -32,6 +32,12 @@ log = logging.getLogger("yellows_pixel_buddies")
 MAX_HISTORY_TURNS_IN_MEMORY = 200   # MemoryManager.history is trimmed to this (REVIEW M21)
 MAX_FACTS = 50                      # permanent facts go into EVERY prompt: keep them bounded (REVIEW C5)
 MAX_FACT_CHARS = 200
+# The same error (same trigger text + message) is recorded once per window. A failing timer used to write the
+# identical "[Runtime Exception]" turn thousands of times into one session.
+ERROR_DEDUP_WINDOW_S = 600.0
+
+# add_fact_status() results
+FACT_ADDED, FACT_DUPLICATE, FACT_FULL, FACT_EMPTY, FACT_ERROR = "added", "duplicate", "full", "empty", "error"
 
 # Set by the app from its configuration section (yellows_pixel_buddies.py) via configure().
 GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -117,6 +123,8 @@ class MemoryManager:
         self.recent_ambient_dialogues: deque[dict[str, any]] = deque(maxlen=4)
         # Temporary in-memory only storage for physical actions, body state & physics events (never saved to disk)
         self.recent_physical_actions: deque[dict[str, any]] = deque(maxlen=12)
+        # (user_text, error) -> monotonic time it was last recorded; collapses error loops (see record_error)
+        self._recent_errors: dict[tuple[str, str], float] = {}
 
     def _store_corrupt(self, path: Path, backup: Path | None) -> None:
         cb = self.on_store_corrupt
@@ -1828,8 +1836,21 @@ class MemoryManager:
         anim: str = "burnt",
         had_screen: bool = False,
     ) -> None:
-        """Record an error turn in history and persist to session file with error formatting."""
+        """Record an error turn in history and persist to session file with error formatting.
+
+        An identical error (same ``user_text`` and message) seen again within ERROR_DEDUP_WINDOW_S is not recorded
+        again, so an error loop can't flood the session file and the in-memory history.
+        """
         error_msg = privacy.redact_secrets(error_msg)          # REVIEW M9
+        now = time.monotonic()
+        key = (str(user_text or ""), str(error_msg or ""))
+        last = self._recent_errors.get(key)
+        if last is not None and now - last < ERROR_DEDUP_WINDOW_S:
+            log.debug("record_error: suppressed repeat of %r", key[1][:80])
+            return
+        if len(self._recent_errors) > 64:
+            self._recent_errors = {k: t for k, t in self._recent_errors.items() if now - t < ERROR_DEDUP_WINDOW_S}
+        self._recent_errors[key] = now
         spoken_text = privacy.redact_secrets(spoken_text) if spoken_text else spoken_text
         pink_entry = spoken_text if spoken_text else f"[Error: {error_msg}]"
         turn = {
@@ -2097,7 +2118,7 @@ class MemoryManager:
         for f in selected_files:
             try:
                 data = sessions.load_session(f)
-                msgs = data.get("messages", [])
+                msgs = [m for m in data.get("messages", []) if not sessions.is_error_turn(m)]
                 if not msgs:
                     continue
                 first_ts = msgs[0].get("timestamp", "")
@@ -2206,6 +2227,8 @@ class MemoryManager:
                 data = sessions.load_session(f)
                 msgs = data.get("messages", [])
                 for m in reversed(msgs):
+                    if sessions.is_error_turn(m):
+                        continue
                     u = m.get("user", "")
                     p = m.get("pink", "")
                     if pattern.search(u) or pattern.search(p):

@@ -6124,6 +6124,8 @@ class GeminiWorkerThread(QThread):
         now = datetime.datetime.now()
 
         for turn in self.history[-30:]:
+            if sessions.is_error_turn(turn):
+                continue    # "[ERROR] * KABOOM..." lines are not conversation; never replay them to the model
             u_text = turn.get("user", "")
             p_text = turn.get("pink", "")
             turn_dt = None
@@ -10188,6 +10190,8 @@ class YellowsPixelBuddies(QWidget):
         active_session_turns = []
         if hasattr(self, "_memory") and hasattr(self._memory, "history") and self._memory.history:
             for turn in self._memory.history[-12:]:
+                if sessions.is_error_turn(turn):
+                    continue
                 u_txt = turn.get("user", "")
                 p_txt = turn.get("pink", "")
                 if u_txt.startswith("[Pink asked:"):
