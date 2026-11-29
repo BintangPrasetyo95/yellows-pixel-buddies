@@ -184,11 +184,8 @@ def test_ai_fact_tag_still_records_visual_source(mem):
 
 
 @pytest.fixture
-def shop(qapp, mem, monkeypatch):
+def shop(qapp, mem):
     import shop_window
-    # The shop's no-memory fallback uses FACTS_PATH (<repo>/memory/facts.json), which ignores PINK_DATA_DIR.
-    # Point it at the temp store so these tests can never touch the developer's real facts.
-    monkeypatch.setattr(shop_window, "FACTS_PATH", mem.facts_path)
     w = shop_window.DeltaruneShopWindow(pet_ref=None, memory=mem, font_family="Arial")
     yield w
     w.hide()
@@ -216,8 +213,41 @@ def test_shop_reports_duplicates_and_saves_new_facts(shop, mem):
     assert _notes(mem) == ["likes tea"]
 
 
-def test_shop_without_memory_manager_still_enforces_the_cap(shop, mem):
+def test_shop_without_memory_manager_still_enforces_the_cap(shop, mem, monkeypatch):
+    import shop_window
     _fill_facts(mem)
+    monkeypatch.setattr(shop_window, "FACTS_PATH", mem.facts_path)   # this test's own store, not the shared one
     shop._memory = None                                   # standalone fallback writes the file itself
     assert shop._save_facts(new_note="one more") == "full"
     assert len(_notes(mem)) == M.MAX_FACTS
+
+
+# =====================================================================================
+# Test isolation: the shop never touches <repo>/memory
+# =====================================================================================
+
+def test_shop_fallback_paths_follow_pink_data_dir():
+    import os
+    from pathlib import Path
+
+    import shop_window
+    data_dir = Path(os.environ["PINK_DATA_DIR"]).resolve()
+    repo_memory = (Path(shop_window.__file__).resolve().parent / "memory").resolve()
+    for p in (shop_window.WALLET_PATH, shop_window.FACTS_PATH, shop_window.GOALS_PATH):
+        assert p.resolve().is_relative_to(data_dir), p
+        assert not p.resolve().is_relative_to(repo_memory), p
+
+
+def test_shop_with_memory_uses_only_its_facts_file(shop, mem, monkeypatch, tmp_path):
+    import shop_window
+    decoy = tmp_path / "decoy" / "facts.json"           # stands in for <repo>/memory/facts.json
+    decoy.parent.mkdir()
+    decoy.write_text('{"user_name": "Real", "notes": ["real private fact"]}', encoding="utf-8")
+    monkeypatch.setattr(shop_window, "FACTS_PATH", decoy)
+    mem.facts_path.unlink(missing_ok=True)               # the trap: memory's file doesn't exist (yet)
+    assert shop._get_facts_file_path() == mem.facts_path
+    assert shop._get_fact_notes() == []                  # never reads the decoy
+    _submit_fact(shop, "likes tea")
+    assert _notes(mem) == ["likes tea"]
+    assert "real private fact" in decoy.read_text(encoding="utf-8")
+    assert "likes tea" not in decoy.read_text(encoding="utf-8")

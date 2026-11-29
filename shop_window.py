@@ -88,9 +88,12 @@ FONTS_DIR = _BASE_DIR / "fonts" / "determination"
 DETERMINATION_FONT_PATH = FONTS_DIR / "determination.ttf"
 if not DETERMINATION_FONT_PATH.exists():
     DETERMINATION_FONT_PATH = _BASE_DIR / "fonts" / "determination.ttf"
-WALLET_PATH = _BASE_DIR / "memory" / "wallet.json"
-FACTS_PATH = _BASE_DIR / "memory" / "facts.json"
-GOALS_PATH = _BASE_DIR / "memory" / "goals.json"
+# Fallbacks for a shop opened without a MemoryManager. Same override rule as _resolve_user_data_dir() in the
+# main app: an explicit PINK_DATA_DIR (the test suite sets it) means exactly that folder, never the repo's memory/.
+_FALLBACK_DATA_DIR = Path(os.environ["PINK_DATA_DIR"]) if os.environ.get("PINK_DATA_DIR", "").strip() else _BASE_DIR
+WALLET_PATH = _FALLBACK_DATA_DIR / "memory" / "wallet.json"
+FACTS_PATH = _FALLBACK_DATA_DIR / "memory" / "facts.json"
+GOALS_PATH = _FALLBACK_DATA_DIR / "memory" / "goals.json"
 
 # Native canvas dimensions
 CANVAS_W = 640
@@ -1139,7 +1142,7 @@ class DeltaruneShopWindow(QWidget):
         mem = self._memory or (self._pet._memory if self._pet and hasattr(self._pet, "_memory") else None)
         # In the packaged .exe, _BASE_DIR is PyInstaller's temp extract folder; sessions live in the user data
         # folder MemoryManager writes to (REVIEW H17).
-        sessions_dir = getattr(mem, "sessions_dir", None) or (_BASE_DIR / "memory" / "sessions")
+        sessions_dir = getattr(mem, "sessions_dir", None) or (_FALLBACK_DATA_DIR / "memory" / "sessions")
         if sessions_dir.exists():
             for s_file in sessions.session_files(sessions_dir)[:12]:
                 try:
@@ -1255,11 +1258,8 @@ class DeltaruneShopWindow(QWidget):
             self.set_dialogue("* Couldn't find that goal, silly!")
 
     def _get_facts_file_path(self) -> Path:
-        if hasattr(self, "_memory") and self._memory and hasattr(self._memory, "facts_path"):
-            if self._memory.facts_path.exists():
-                return self._memory.facts_path
-        if FACTS_PATH.exists():
-            return FACTS_PATH
+        # With a MemoryManager attached, its file is the only one, even before it exists. (Falling back to
+        # FACTS_PATH here made the shop read and write <repo>/memory/facts.json in tests.)
         if hasattr(self, "_memory") and self._memory and hasattr(self._memory, "facts_path"):
             return self._memory.facts_path
         return FACTS_PATH
