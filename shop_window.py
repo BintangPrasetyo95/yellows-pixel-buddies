@@ -30,6 +30,7 @@ import datetime
 from pink.ai import protocol
 from pink.storage import sessions
 from pink.storage.json_store import JsonStore, StoreCorrupt
+from pink.storage.manager import MAX_FACT_CHARS, MAX_FACTS
 from pink.shop import menus
 from pink.text import intents
 from pink.text.intents import evaluate_task_value  # noqa: F401 - used below and re-exported
@@ -87,9 +88,12 @@ FONTS_DIR = _BASE_DIR / "fonts" / "determination"
 DETERMINATION_FONT_PATH = FONTS_DIR / "determination.ttf"
 if not DETERMINATION_FONT_PATH.exists():
     DETERMINATION_FONT_PATH = _BASE_DIR / "fonts" / "determination.ttf"
-WALLET_PATH = _BASE_DIR / "memory" / "wallet.json"
-FACTS_PATH = _BASE_DIR / "memory" / "facts.json"
-GOALS_PATH = _BASE_DIR / "memory" / "goals.json"
+# Fallbacks for a shop opened without a MemoryManager. Same override rule as _resolve_user_data_dir() in the
+# main app: an explicit PINK_DATA_DIR (the test suite sets it) means exactly that folder, never the repo's memory/.
+_FALLBACK_DATA_DIR = Path(os.environ["PINK_DATA_DIR"]) if os.environ.get("PINK_DATA_DIR", "").strip() else _BASE_DIR
+WALLET_PATH = _FALLBACK_DATA_DIR / "memory" / "wallet.json"
+FACTS_PATH = _FALLBACK_DATA_DIR / "memory" / "facts.json"
+GOALS_PATH = _FALLBACK_DATA_DIR / "memory" / "goals.json"
 
 # Native canvas dimensions
 CANVAS_W = 640
@@ -1138,7 +1142,7 @@ class DeltaruneShopWindow(QWidget):
         mem = self._memory or (self._pet._memory if self._pet and hasattr(self._pet, "_memory") else None)
         # In the packaged .exe, _BASE_DIR is PyInstaller's temp extract folder; sessions live in the user data
         # folder MemoryManager writes to (REVIEW H17).
-        sessions_dir = getattr(mem, "sessions_dir", None) or (_BASE_DIR / "memory" / "sessions")
+        sessions_dir = getattr(mem, "sessions_dir", None) or (_FALLBACK_DATA_DIR / "memory" / "sessions")
         if sessions_dir.exists():
             for s_file in sessions.session_files(sessions_dir)[:12]:
                 try:
@@ -1254,11 +1258,8 @@ class DeltaruneShopWindow(QWidget):
             self.set_dialogue("* Couldn't find that goal, silly!")
 
     def _get_facts_file_path(self) -> Path:
-        if hasattr(self, "_memory") and self._memory and hasattr(self._memory, "facts_path"):
-            if self._memory.facts_path.exists():
-                return self._memory.facts_path
-        if FACTS_PATH.exists():
-            return FACTS_PATH
+        # With a MemoryManager attached, its file is the only one, even before it exists. (Falling back to
+        # FACTS_PATH here made the shop read and write <repo>/memory/facts.json in tests.)
         if hasattr(self, "_memory") and self._memory and hasattr(self._memory, "facts_path"):
             return self._memory.facts_path
         return FACTS_PATH
@@ -1304,12 +1305,19 @@ class DeltaruneShopWindow(QWidget):
         if isinstance(data.get("note_sources"), dict):
             data["note_sources"].pop(note_text, None)
 
-    def _save_facts(self, name: str | None = None, new_note: str | None = None) -> None:
-        if name and hasattr(self, "_memory") and self._memory and hasattr(self._memory, "set_user_name"):
-            self._memory.set_user_name(name)
-        if new_note and hasattr(self, "_memory") and self._memory and hasattr(self._memory, "add_fact"):
-            self._memory.add_fact(new_note)
+    def _save_facts(self, name: str | None = None, new_note: str | None = None) -> str:
+        """Save a nickname and/or a new fact note. Returns the add_fact_status() result for ``new_note``
+        ("added", "duplicate", "full", "empty", "error"), or "added" when only the name was saved.
 
+        With a MemoryManager attached it is the only writer: it enforces MAX_FACTS and duplicate checks.
+        """
+        mem = getattr(self, "_memory", None)
+        if mem is not None and hasattr(mem, "add_fact_status") and hasattr(mem, "set_user_name"):
+            if name:
+                mem.set_user_name(name)
+            return mem.add_fact_status(new_note) if new_note else "added"
+
+        # No memory manager (standalone shop): same rules, written directly.
         p = self._get_facts_file_path()
         data = {"user_name": "Minion", "notes": []}
         if p.exists():
@@ -1317,18 +1325,32 @@ class DeltaruneShopWindow(QWidget):
                 data = self._json_read(p)
             except Exception:
                 pass
+        status = "added"
         if name:
             data["user_name"] = name
         if new_note:
+            note = new_note.strip()[:MAX_FACT_CHARS].rstrip()
             notes = data.get("notes", [])
-            if new_note not in notes:
-                notes.append(new_note)
+            if not isinstance(notes, list):
+                notes = []
+            if not note:
+                status = "empty"
+            elif any(isinstance(n, str) and n.strip().lower() == note.lower() for n in notes):
+                status = "duplicate"
+            elif len(notes) >= MAX_FACTS:
+                status = "full"
+            else:
+                notes.append(note)
             data["notes"] = notes
+            if status != "added" and not name:
+                return status
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             self._json_write(p, data)
         except Exception as e:
             log.warning("Error saving facts to %s: %s", p, e)
+            return "error"
+        return status
 
     def _edit_fact_note(self, old_text: str, new_text: str) -> bool:
         notes = self._get_fact_notes()
@@ -2423,9 +2445,17 @@ class DeltaruneShopWindow(QWidget):
             play_sound("save")
             self.set_dialogue(f"* I shall address you as '{val}' from now on, darling!")
         elif self._input_mode == "fact_note":
-            self._save_facts(new_note=val)
-            play_sound("save")
-            self.set_dialogue(f"* Inscribed into my permanent fact logs:\n* \"{val}\"")
+            status = self._save_facts(new_note=val)
+            if status == "added":
+                play_sound("save")
+                self.set_dialogue(f"* Inscribed into my permanent fact logs:\n* \"{val}\"")
+            else:
+                play_sound("menu_move")
+                self.set_dialogue({
+                    "duplicate": "* That one is already in my fact logs, darling!",
+                    "full": (f"* My permanent fact logs are full ({MAX_FACTS} facts)!\n"
+                             "* Discard an old one first, darling."),
+                }.get(status, "* My quill snapped... I couldn't save that one. Try again later!"))
         elif self._input_mode == "edit_fact_note":
             old_text = self._inspect_item_text
             self._edit_fact_note(old_text, val)

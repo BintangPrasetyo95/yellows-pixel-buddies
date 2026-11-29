@@ -6124,6 +6124,8 @@ class GeminiWorkerThread(QThread):
         now = datetime.datetime.now()
 
         for turn in self.history[-30:]:
+            if sessions.is_error_turn(turn):
+                continue    # "[ERROR] * KABOOM..." lines are not conversation; never replay them to the model
             u_text = turn.get("user", "")
             p_text = turn.get("pink", "")
             turn_dt = None
@@ -10188,6 +10190,8 @@ class YellowsPixelBuddies(QWidget):
         active_session_turns = []
         if hasattr(self, "_memory") and hasattr(self._memory, "history") and self._memory.history:
             for turn in self._memory.history[-12:]:
+                if sessions.is_error_turn(turn):
+                    continue
                 u_txt = turn.get("user", "")
                 p_txt = turn.get("pink", "")
                 if u_txt.startswith("[Pink asked:"):
@@ -11448,8 +11452,13 @@ RULES:
                 detected_name = name_match.group(1).strip()
                 if detected_name:
                     self._memory.set_user_name(detected_name)
-            ok = self._memory.add_fact(fact_content)
-            reply = f"* Hmph! Stored in my permanent memory core, minion:\n* \"{fact_content}\"" if ok else "* I already knew that, dummy!"
+            status = self._memory.add_fact_status(fact_content)
+            reply = {
+                memory_manager.FACT_ADDED: f"* Hmph! Stored in my permanent memory core, minion:\n* \"{fact_content}\"",
+                memory_manager.FACT_DUPLICATE: "* I already knew that, dummy!",
+                memory_manager.FACT_FULL: (f"* My permanent memory core is FULL ({MAX_FACTS} facts)!\n"
+                                           "* Throw an old one out in the Sanctuary first, minion."),
+            }.get(status, "* Mew?! My memory core sputtered... I couldn't save that. Try again later!")
             self._say(reply, force=True, record_memory=True)
             return True
         return False

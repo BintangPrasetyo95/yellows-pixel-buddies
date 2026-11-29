@@ -144,6 +144,7 @@ def apply_memory_actions(
     if not todo or memory is None:
         return []
     notes: list[str] = []
+    facts_full_noted = False
 
     # Destructive multi-target tags are resolved up front against one snapshot each.
     def targets(kind: str) -> list[str]:
@@ -176,7 +177,15 @@ def apply_memory_actions(
             elif a.kind == "set_user_name":
                 memory.set_user_name(a.args[0])
             elif a.kind == "add_fact":
-                memory.add_fact(a.args[0], source="visual" if policy is MemoryPolicy.ADDITIVE else "chat")
+                fact_source = "visual" if policy is MemoryPolicy.ADDITIVE else "chat"
+                if hasattr(memory, "add_fact_status"):
+                    status = memory.add_fact_status(a.args[0], source=fact_source)
+                else:
+                    status = "added" if memory.add_fact(a.args[0], source=fact_source) else "error"
+                if status == "full" and not facts_full_noted:
+                    facts_full_noted = True
+                    notes.append("* (My permanent fact logs are full, so I couldn't remember that. "
+                                 "Clear some out in the Sanctuary!)")
             elif a.kind == "add_temp_fact":
                 memory.add_temporary_fact(a.args[0], source=source)
             elif a.kind == "add_curiosity":
