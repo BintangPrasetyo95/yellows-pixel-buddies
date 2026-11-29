@@ -446,14 +446,19 @@ class MemoryManager:
         return ""
 
     def add_fact(self, fact_text: str, source: str = "chat") -> bool:
+        """True if the fact was stored. Use add_fact_status() when the caller tells the user why it wasn't."""
+        return self.add_fact_status(fact_text, source) == FACT_ADDED
+
+    def add_fact_status(self, fact_text: str, source: str = "chat") -> str:
         """Permanently store a new fact about the user or companion in facts.json.
 
+        Returns FACT_ADDED, FACT_DUPLICATE, FACT_FULL, FACT_EMPTY or FACT_ERROR (could not be saved).
         Capped at MAX_FACTS notes of MAX_FACT_CHARS each (facts go into every prompt); facts that came from a turn
         with a screenshot/image are recorded under "note_sources" so they can be reviewed (REVIEW C5).
         """
-        fact_text = fact_text.strip()[:MAX_FACT_CHARS].rstrip()
+        fact_text = (fact_text or "").strip()[:MAX_FACT_CHARS].rstrip()
         if not fact_text:
-            return False
+            return FACT_EMPTY
         data = {}
         if self.facts_path.exists():
             try:
@@ -464,21 +469,21 @@ class MemoryManager:
         if not isinstance(notes, list):
             notes = []
             data["notes"] = notes
-        if any(n.strip().lower() == fact_text.lower() for n in notes):
-            return False
+        if any(isinstance(n, str) and n.strip().lower() == fact_text.lower() for n in notes):
+            return FACT_DUPLICATE
         if len(notes) >= MAX_FACTS:
             log.warning("Not saving fact: the limit of %d permanent facts is reached.", MAX_FACTS)
-            return False
+            return FACT_FULL
         notes.append(fact_text)
         if source != "chat":
             data.setdefault("note_sources", {})[fact_text] = source
         try:
             self._save_json(self.facts_path, data)
             log.info("Saved new permanent fact: %s", fact_text)
-            return True
+            return FACT_ADDED
         except Exception as err:
             log.warning("Could not save fact: %s", err)
-            return False
+            return FACT_ERROR
 
     def get_active_temporary_facts(self, max_age_hours: float = 48.0) -> list[dict]:
         """Read temporary facts from temp_facts.json, auto-prune anything older than 48 hours (2 days), and return active ones."""

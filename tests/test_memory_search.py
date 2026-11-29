@@ -1,15 +1,19 @@
 """Memory search work (temp/MEMORY_SEARCH_PLAN.md).
 
 Phase A: error turns are collapsed when they repeat and never reach prompts or past-session search.
+Phase B: a full fact store is reported honestly, and the shop can't bypass MAX_FACTS.
 """
 from __future__ import annotations
 
 import datetime
 import json
+import types
 
+import pytest
 import requests
 
 import yellows_pixel_buddies as ypb
+from pink.storage import actions as A
 from pink.storage import manager as M
 from pink.storage import sessions as S
 
@@ -115,3 +119,105 @@ def test_worker_never_replays_error_turns_to_gemini(qapp, monkeypatch):
     payload = repr(sent[0]["contents"])
     assert "hi pink" in payload and "what's up" in payload
     assert "KABOOM" not in payload and "Runtime Exception" not in payload
+
+
+# =====================================================================================
+# Phase B - fact cap honesty
+# =====================================================================================
+
+def _fill_facts(mem, n: int = M.MAX_FACTS) -> None:
+    for i in range(n):
+        assert mem.add_fact_status(f"fact number {i}") == M.FACT_ADDED
+
+
+def _notes(mem) -> list[str]:
+    return json.loads(mem.facts_path.read_text(encoding="utf-8"))["notes"]
+
+
+def test_add_fact_status_tells_the_cases_apart(mem):
+    assert mem.add_fact_status("likes tea") == M.FACT_ADDED
+    assert mem.add_fact_status("  LIKES TEA ") == M.FACT_DUPLICATE
+    assert mem.add_fact_status("   ") == M.FACT_EMPTY
+    _fill_facts(mem, M.MAX_FACTS - 1)
+    assert mem.add_fact_status("one too many") == M.FACT_FULL
+    assert len(_notes(mem)) == M.MAX_FACTS
+
+
+def test_add_fact_status_reports_a_corrupt_store(mem):
+    mem.facts_path.write_text('{"notes": ["a"', encoding="utf-8")       # cut off mid-write
+    assert mem.add_fact_status("likes tea") == M.FACT_ERROR
+    assert mem.facts_path.read_text(encoding="utf-8") == '{"notes": ["a"'  # never overwritten
+
+
+def test_add_fact_bool_is_unchanged(mem):
+    assert mem.add_fact("likes tea") is True
+    assert mem.add_fact("likes tea") is False
+
+
+def _fact_cmd(mem, text: str) -> str:
+    said = []
+    fake = types.SimpleNamespace(_memory=mem, _say=lambda msg, **kw: said.append(msg))
+    assert ypb.YellowsPixelBuddies._cmd_fact(fake, text, text.lower()) is True
+    return said[-1]
+
+
+def test_fact_command_says_full_not_duplicate(mem):
+    assert "Stored" in _fact_cmd(mem, "/fact I like tea")
+    assert "already knew" in _fact_cmd(mem, "/fact I like tea")
+    _fill_facts(mem, M.MAX_FACTS - 1)
+    reply = _fact_cmd(mem, "/fact I own a cat")
+    assert "FULL" in reply and "already knew" not in reply
+
+
+def test_ai_fact_tag_on_a_full_store_adds_one_note(mem):
+    _fill_facts(mem)
+    acts = A.parse_memory_tags("* sure [add_fact: owns a cat] [add_fact: likes jazz]")
+    notes = A.apply_memory_actions(mem, acts, A.MemoryPolicy.FULL)
+    assert len([n for n in notes if "full" in n]) == 1
+    assert len(_notes(mem)) == M.MAX_FACTS
+
+
+def test_ai_fact_tag_still_records_visual_source(mem):
+    A.apply_memory_actions(mem, A.parse_memory_tags("[add_fact: uses a dark theme]"), A.MemoryPolicy.ADDITIVE)
+    data = json.loads(mem.facts_path.read_text(encoding="utf-8"))
+    assert data["note_sources"] == {"uses a dark theme": "visual"}
+
+
+@pytest.fixture
+def shop(qapp, mem, monkeypatch):
+    import shop_window
+    # The shop's no-memory fallback uses FACTS_PATH (<repo>/memory/facts.json), which ignores PINK_DATA_DIR.
+    # Point it at the temp store so these tests can never touch the developer's real facts.
+    monkeypatch.setattr(shop_window, "FACTS_PATH", mem.facts_path)
+    w = shop_window.DeltaruneShopWindow(pet_ref=None, memory=mem, font_family="Arial")
+    yield w
+    w.hide()
+    w.close()
+
+
+def _submit_fact(shop, text: str) -> str:
+    shop._input_mode = "fact_note"
+    shop._ai_input.setText(text)
+    shop._on_input_submitted()
+    return shop._dialogue_text
+
+
+def test_shop_cannot_bypass_the_fact_cap(shop, mem):
+    _fill_facts(mem)
+    reply = _submit_fact(shop, "sneaky extra fact")
+    assert "full" in reply and "Inscribed" not in reply
+    assert len(_notes(mem)) == M.MAX_FACTS
+    assert "sneaky extra fact" not in _notes(mem)
+
+
+def test_shop_reports_duplicates_and_saves_new_facts(shop, mem):
+    assert "Inscribed" in _submit_fact(shop, "likes tea")
+    assert "already" in _submit_fact(shop, "Likes Tea")
+    assert _notes(mem) == ["likes tea"]
+
+
+def test_shop_without_memory_manager_still_enforces_the_cap(shop, mem):
+    _fill_facts(mem)
+    shop._memory = None                                   # standalone fallback writes the file itself
+    assert shop._save_facts(new_note="one more") == "full"
+    assert len(_notes(mem)) == M.MAX_FACTS

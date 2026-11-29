@@ -11452,8 +11452,13 @@ RULES:
                 detected_name = name_match.group(1).strip()
                 if detected_name:
                     self._memory.set_user_name(detected_name)
-            ok = self._memory.add_fact(fact_content)
-            reply = f"* Hmph! Stored in my permanent memory core, minion:\n* \"{fact_content}\"" if ok else "* I already knew that, dummy!"
+            status = self._memory.add_fact_status(fact_content)
+            reply = {
+                memory_manager.FACT_ADDED: f"* Hmph! Stored in my permanent memory core, minion:\n* \"{fact_content}\"",
+                memory_manager.FACT_DUPLICATE: "* I already knew that, dummy!",
+                memory_manager.FACT_FULL: (f"* My permanent memory core is FULL ({MAX_FACTS} facts)!\n"
+                                           "* Throw an old one out in the Sanctuary first, minion."),
+            }.get(status, "* Mew?! My memory core sputtered... I couldn't save that. Try again later!")
             self._say(reply, force=True, record_memory=True)
             return True
         return False

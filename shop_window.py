@@ -30,6 +30,7 @@ import datetime
 from pink.ai import protocol
 from pink.storage import sessions
 from pink.storage.json_store import JsonStore, StoreCorrupt
+from pink.storage.manager import MAX_FACT_CHARS, MAX_FACTS
 from pink.shop import menus
 from pink.text import intents
 from pink.text.intents import evaluate_task_value  # noqa: F401 - used below and re-exported
@@ -1304,12 +1305,19 @@ class DeltaruneShopWindow(QWidget):
         if isinstance(data.get("note_sources"), dict):
             data["note_sources"].pop(note_text, None)
 
-    def _save_facts(self, name: str | None = None, new_note: str | None = None) -> None:
-        if name and hasattr(self, "_memory") and self._memory and hasattr(self._memory, "set_user_name"):
-            self._memory.set_user_name(name)
-        if new_note and hasattr(self, "_memory") and self._memory and hasattr(self._memory, "add_fact"):
-            self._memory.add_fact(new_note)
+    def _save_facts(self, name: str | None = None, new_note: str | None = None) -> str:
+        """Save a nickname and/or a new fact note. Returns the add_fact_status() result for ``new_note``
+        ("added", "duplicate", "full", "empty", "error"), or "added" when only the name was saved.
 
+        With a MemoryManager attached it is the only writer: it enforces MAX_FACTS and duplicate checks.
+        """
+        mem = getattr(self, "_memory", None)
+        if mem is not None and hasattr(mem, "add_fact_status") and hasattr(mem, "set_user_name"):
+            if name:
+                mem.set_user_name(name)
+            return mem.add_fact_status(new_note) if new_note else "added"
+
+        # No memory manager (standalone shop): same rules, written directly.
         p = self._get_facts_file_path()
         data = {"user_name": "Minion", "notes": []}
         if p.exists():
@@ -1317,18 +1325,32 @@ class DeltaruneShopWindow(QWidget):
                 data = self._json_read(p)
             except Exception:
                 pass
+        status = "added"
         if name:
             data["user_name"] = name
         if new_note:
+            note = new_note.strip()[:MAX_FACT_CHARS].rstrip()
             notes = data.get("notes", [])
-            if new_note not in notes:
-                notes.append(new_note)
+            if not isinstance(notes, list):
+                notes = []
+            if not note:
+                status = "empty"
+            elif any(isinstance(n, str) and n.strip().lower() == note.lower() for n in notes):
+                status = "duplicate"
+            elif len(notes) >= MAX_FACTS:
+                status = "full"
+            else:
+                notes.append(note)
             data["notes"] = notes
+            if status != "added" and not name:
+                return status
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
             self._json_write(p, data)
         except Exception as e:
             log.warning("Error saving facts to %s: %s", p, e)
+            return "error"
+        return status
 
     def _edit_fact_note(self, old_text: str, new_text: str) -> bool:
         notes = self._get_fact_notes()
@@ -2423,9 +2445,17 @@ class DeltaruneShopWindow(QWidget):
             play_sound("save")
             self.set_dialogue(f"* I shall address you as '{val}' from now on, darling!")
         elif self._input_mode == "fact_note":
-            self._save_facts(new_note=val)
-            play_sound("save")
-            self.set_dialogue(f"* Inscribed into my permanent fact logs:\n* \"{val}\"")
+            status = self._save_facts(new_note=val)
+            if status == "added":
+                play_sound("save")
+                self.set_dialogue(f"* Inscribed into my permanent fact logs:\n* \"{val}\"")
+            else:
+                play_sound("menu_move")
+                self.set_dialogue({
+                    "duplicate": "* That one is already in my fact logs, darling!",
+                    "full": (f"* My permanent fact logs are full ({MAX_FACTS} facts)!\n"
+                             "* Discard an old one first, darling."),
+                }.get(status, "* My quill snapped... I couldn't save that one. Try again later!"))
         elif self._input_mode == "edit_fact_note":
             old_text = self._inspect_item_text
             self._edit_fact_note(old_text, val)
