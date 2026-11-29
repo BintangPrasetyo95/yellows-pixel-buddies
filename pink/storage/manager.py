@@ -23,6 +23,7 @@ from typing import Any
 
 import privacy
 from pink.ai import protocol
+from pink.storage import index as memory_index
 from pink.storage import sessions
 from pink.storage.json_store import JsonStore, StoreCorrupt
 from pink.text.intents import evaluate_goal_value, parse_clock_time, parse_target_date
@@ -2190,11 +2191,55 @@ class MemoryManager:
         overview, _ = self.get_recent_sessions_overview(max_days=2, max_sessions=6)
         return overview
 
+    @property
+    def index(self) -> memory_index.MemoryIndex:
+        """The session search index (memory/memory_index.sqlite3, a rebuildable cache). Opened lazily."""
+        idx = getattr(self, "_index", None)
+        if idx is None:
+            idx = self._index = memory_index.MemoryIndex(self.memory_dir / memory_index.INDEX_FILENAME,
+                                                         self.sessions_dir)
+        return idx
+
+    def close_index(self) -> None:
+        idx = getattr(self, "_index", None)
+        if idx is not None:
+            idx.close()
+
+    def warm_index(self) -> None:
+        """Build/sync the index ahead of the first question. Safe on any thread; never raises."""
+        try:
+            self.index.sync()
+        except Exception as err:
+            log.info("Memory index warm-up skipped: %s", err)
+
     def search_past_sessions(self, query: str, exclude_filenames: set[str] | None = None, max_results: int = 4,
-                             max_files: int = 200) -> str:
-        """Search the newest ``max_files`` older session files for keywords when the user asks about past events.
+                             max_files: int | None = None) -> str:
+        """Find older chat turns relevant to ``query`` (prompt-ready text, or "" when nothing is relevant enough).
+
+        Uses the FTS5 index; falls back to the plain keyword scan when SQLite has no FTS5 or the index fails.
+        ``max_files`` limits the search to the newest N session files (None: all of them).
         Call it off the GUI thread (see GeminiWorkerThread.system_suffix_fn).
         """
+        if not query or len(query.strip()) < 3:
+            return ""
+        exclude = set(exclude_filenames) if exclude_filenames else set()
+        exclude.add(self.session_file.name)
+        only = None
+        if max_files is not None:
+            only = {p.name for p in sessions.session_files(self.sessions_dir)[:max_files]}
+        try:
+            hits = self.index.search(query, exclude_files=exclude, only_files=only, max_results=max_results)
+            return memory_index.format_hits(
+                hits, clean_pink=lambda p: protocol.strip_tags(p, ("anim", "mode", "ghost")))
+        except memory_index.IndexUnavailable as err:
+            log.debug("Memory index unavailable (%s); using the plain session search.", err)
+        except Exception as err:
+            log.warning("Memory index search failed (%s); using the plain session search.", err)
+        return self._search_past_sessions_legacy(query, exclude, max_results, max_files or 200)
+
+    def _search_past_sessions_legacy(self, query: str, exclude_filenames: set[str] | None = None,
+                                     max_results: int = 4, max_files: int = 200) -> str:
+        """The pre-index search: whole-word regex over the newest ``max_files`` files, newest hits first."""
         if not query or len(query.strip()) < 3:
             return ""
 

@@ -159,6 +159,7 @@ class Case:
     expect: tuple[str, ...] = ()        # all must appear in the output (case-insensitive)
     expect_none: bool = False           # nothing relevant exists: the output must be empty
     note: str = ""
+    reject: tuple[str, ...] = ()        # none of these may appear (an unrelated turn sneaking in)
 
 
 CASES: tuple[Case, ...] = (
@@ -189,6 +190,12 @@ CASES: tuple[Case, ...] = (
     Case("no_dog", "negative", "did I tell you about my dog?", expect_none=True),
     Case("no_beach", "negative", "did we talk about my beach trip today?", expect_none=True,
          note="'today' matches unrelated noise; no beach was ever mentioned"),
+    # --- held out: phrasings written after the index was tuned on the cases above
+    Case("music_night", "holdout", "what music do I listen to every night?", ("Mili",), reject=("Mochi",),
+         note="'every' must not match 'everyone' in the cat turn"),
+    Case("adopt_pets", "holdout", "did I adopt any pets?", ("kittens",)),
+    Case("urp", "holdout", "remember the URP thing?", ("magenta",)),
+    Case("masakan", "holdout", "masakan apa yang kubuat?", ("nasi goreng",)),
     # --- out of reach for any keyword index (reported, not targeted by Phase D)
     Case("cross_lang", "cross_language", "kapan aku sakit kepala?", ("headache",)),
     Case("paraphrase", "semantic", "how did that job application go?", ("internship",)),
@@ -211,7 +218,7 @@ def grade(case: Case, output: str) -> bool:
     if case.expect_none:
         return not output.strip()
     low = output.lower()
-    return all(e.lower() in low for e in case.expect)
+    return all(e.lower() in low for e in case.expect) and not any(r.lower() in low for r in case.reject)
 
 
 def evaluate(search_fn: Callable[[str], str], gate_fn: Callable[[str], bool] | None = None) -> list[Result]:
@@ -222,19 +229,28 @@ def evaluate(search_fn: Callable[[str], str], gate_fn: Callable[[str], bool] | N
     return out
 
 
-def report(results: list[Result]) -> str:
-    rows = [f"{'case':<17} {'category':<17} {'found':<6} {'gated':<6} note"]
-    for r in results:
-        rows.append(f"{r.case.id:<17} {r.case.category:<17} {'yes' if r.found else 'NO':<6} "
-                    f"{'yes' if r.gated else 'no':<6} {r.case.note}")
+def summary(results: list[Result], label: str) -> list[str]:
     targeted = [r for r in results if r.case.category not in KEYWORD_LIMIT]
+    beyond = [r for r in results if r.case.category in KEYWORD_LIMIT]
+    answerable = [r for r in results if not r.case.expect_none]
+    return [f"{label}: found {sum(r.found for r in targeted)}/{len(targeted)} keyword-reachable cases, "
+            f"{sum(r.found for r in beyond)}/{len(beyond)} beyond-keyword; "
+            f"end to end with today's gate {sum(r.found and r.gated for r in answerable)}/{len(answerable)} "
+            f"answerable"]
+
+
+def report(results: list[Result], baseline: list[Result] | None = None) -> str:
+    """One row per case. With ``baseline`` (the old search), both columns are shown."""
+    head = f"{'case':<17} {'category':<17} " + (f"{'old':<5} " if baseline else "") + f"{'found':<6} {'gated':<6} note"
+    rows = [head]
+    for i, r in enumerate(results):
+        old = (f"{'yes' if baseline[i].found else 'NO':<5} " if baseline else "")
+        rows.append(f"{r.case.id:<17} {r.case.category:<17} {old}{'yes' if r.found else 'NO':<6} "
+                    f"{'yes' if r.gated else 'no':<6} {r.case.note}")
     rows.append("")
-    rows.append(f"search found: {sum(r.found for r in targeted)}/{len(targeted)} keyword-reachable cases; "
-                f"{sum(r.found for r in results if r.case.category in KEYWORD_LIMIT)}/"
-                f"{sum(1 for r in results if r.case.category in KEYWORD_LIMIT)} beyond-keyword cases")
-    rows.append(f"end to end today (gate fires AND search finds): "
-                f"{sum(r.found and r.gated for r in results if not r.case.expect_none)}/"
-                f"{sum(1 for r in results if not r.case.expect_none)} answerable cases")
+    if baseline:
+        rows += summary(baseline, "old regex search")
+    rows += summary(results, "search_past_sessions")
     return "\n".join(rows)
 
 
@@ -249,7 +265,10 @@ def main() -> None:
 
     mem = MemoryManager(tmp)
     build_corpus(mem.sessions_dir)
-    print(report(evaluate(mem.search_past_sessions, wants_past_session_search)))
+    old = evaluate(lambda q: mem._search_past_sessions_legacy(q, {mem.session_file.name}), wants_past_session_search)
+    new = evaluate(mem.search_past_sessions, wants_past_session_search)
+    mem.close_index()
+    print(report(new, baseline=old))
 
 
 if __name__ == "__main__":

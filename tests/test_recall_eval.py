@@ -1,8 +1,8 @@
-"""Baseline of today's past-session search on the synthetic recall eval (tests/recall_eval.py, plan Phase C).
+"""Past-session search on the synthetic recall eval (tests/recall_eval.py, plan Phases C-D).
 
-Every case today's search misses is ``xfail(strict=True, reason="RECALL <category>")``. When the Phase D index
-makes one pass, the suite fails until its marker is removed, so improvements are recorded case by case.
-Cases a keyword index can't reach (cross-language, paraphrase) are non-strict xfails: not a Phase D target.
+Phase C recorded the old regex search's misses as strict xfails ("RECALL <category>"). The Phase D index fixes
+all of them, so every keyword-reachable case must pass now. ``python -m tests.recall_eval`` prints old vs new.
+Cases a keyword index can't reach (cross-language, paraphrase) stay non-strict xfails: not a Phase D target.
 """
 from __future__ import annotations
 
@@ -12,16 +12,17 @@ import yellows_pixel_buddies as ypb
 from pink.storage.manager import MemoryManager
 from tests import recall_eval as R
 
-# Cases the current regex search misses (verified, see the report: python -m tests.recall_eval)
-BASELINE_MISSES = {"exam_id", "old_session", "detail_truncated", "common_word", "plural", "id_affix", "sighting",
-                   "no_beach"}
+# Cases the old regex search missed; kept to show the fallback still has them (see test_legacy_baseline).
+OLD_SEARCH_MISSES = {"exam_id", "old_session", "detail_truncated", "common_word", "plural", "id_affix", "sighting",
+                     "no_beach", "music_night", "adopt_pets", "masakan"}
 
 
 @pytest.fixture(scope="module")
 def corpus_mem(tmp_path_factory):
     mem = MemoryManager(tmp_path_factory.mktemp("recall"))
     R.build_corpus(mem.sessions_dir)
-    return mem
+    yield mem
+    mem.close_index()
 
 
 def _params():
@@ -29,8 +30,6 @@ def _params():
         marks = []
         if c.category in R.KEYWORD_LIMIT:
             marks.append(pytest.mark.xfail(strict=False, reason=f"RECALL {c.category}: beyond keyword search"))
-        elif c.id in BASELINE_MISSES:
-            marks.append(pytest.mark.xfail(strict=True, reason=f"RECALL {c.category}"))
         yield pytest.param(c, id=c.id, marks=marks)
 
 
@@ -38,6 +37,14 @@ def _params():
 def test_past_session_search_recall(corpus_mem, case):
     out = corpus_mem.search_past_sessions(case.query)
     assert R.grade(case, out), f"{case.query!r} -> {out!r}"
+
+
+def test_legacy_baseline_is_what_phase_c_recorded(corpus_mem):
+    """The fallback (no FTS5) is still the old search: same misses as the Phase C baseline."""
+    exclude = {corpus_mem.session_file.name}
+    misses = {c.id for c in R.CASES if c.category not in R.KEYWORD_LIMIT
+              and not R.grade(c, corpus_mem._search_past_sessions_legacy(c.query, exclude))}
+    assert misses == OLD_SEARCH_MISSES
 
 
 def test_corpus_is_big_enough_to_hit_the_file_cap(corpus_mem):

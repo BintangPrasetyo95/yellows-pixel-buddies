@@ -8669,6 +8669,9 @@ class YellowsPixelBuddies(QWidget):
         self._memory.on_store_corrupt = lambda path, backup: self.memory_error.emit(str(path), str(backup or ""))
         for _p, _b in self._memory.store.blocked().items():   # found corrupt while loading, before we listened
             QTimer.singleShot(4000, lambda p=str(_p), b=str(_b or ""): self._on_memory_error(p, b))
+        # Build/sync the session search index off the GUI thread, after startup has settled (pure sqlite, no Qt).
+        QTimer.singleShot(8000, lambda: threading.Thread(target=self._memory.warm_index, name="memory-index-warm",
+                                                         daemon=True).start())
         self._update_checker_thread: UpdateCheckerThread | None = None
         self._update_downloader_thread: UpdateDownloaderThread | None = None
         self._git_update_thread: GitUpdateThread | None = None
@@ -14614,6 +14617,7 @@ RULES:
             )
             if reply == QMessageBox.Yes:
                 set_run_at_startup(False)
+                self._memory.close_index()        # an open SQLite handle would keep memory_index.sqlite3 alive
                 target_data = USER_DATA_DIR
                 if target_data.is_dir() and target_data.resolve() != _exe_dir.resolve():
                     import shutil
@@ -17472,6 +17476,8 @@ RULES:
             self._voice_overlay.dismiss()
             self._voice_overlay.close()
         self._takeover.abort("Quitting", announce=False)
+        if hasattr(self, "_memory"):
+            self._memory.close_index()
         if hasattr(self, "_dialogue_overlay"):
             self._dialogue_overlay.mark_user_interacted()
             self._dialogue_overlay.dismiss(clear_queue=True)
