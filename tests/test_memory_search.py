@@ -251,3 +251,110 @@ def test_shop_with_memory_uses_only_its_facts_file(shop, mem, monkeypatch, tmp_p
     assert _notes(mem) == ["likes tea"]
     assert "real private fact" in decoy.read_text(encoding="utf-8")
     assert "likes tea" not in decoy.read_text(encoding="utf-8")
+
+
+# =====================================================================================
+# Phase E - /search and the routing of chat turns
+# =====================================================================================
+
+def test_search_reply_lists_facts_turns_and_sightings():
+    hits = [
+        {"ts": "2026-10-05T22:00:00", "kind": "chat", "user": "the shader keeps rendering magenta",
+         "pink": "* Magenta means a missing material, dummy! [anim: angry]", "seen": ""},
+        {"ts": "2026-10-26T23:00:00", "kind": "sight", "user": "[Pink peeks at the screen]", "pink": "* Busy.",
+         "seen": "VS Code with tetris.py open"},
+    ]
+    reply = ypb.format_memory_search_reply("shader", hits, ["works in Unity"])
+    assert reply.startswith("* Found in my royal archives")
+    assert "* Fact: works in Unity" in reply
+    assert '[Oct 05] You: "the shader keeps rendering magenta" / Me: "Magenta means' in reply
+    assert "[anim:" not in reply
+    assert "* [Oct 26] I saw: VS Code with tetris.py open" in reply
+
+
+def test_search_reply_when_nothing_matches():
+    assert "Nothing about \"dragons\"" in ypb.format_memory_search_reply("dragons", [], [])
+
+
+def test_search_memories_finds_facts_and_the_live_session(mem):
+    mem.add_fact("owns two cats named Mochi and Kuro")
+    mem._append_session_message(_turn("Kuro learned to open the fridge", "* A criminal mastermind."))
+    mem.index.sync()
+    hits, facts = mem.search_memories("cat Kuro")
+    assert facts == ["owns two cats named Mochi and Kuro"]
+    assert any("fridge" in h["user"] for h in hits)            # /search covers the current session too
+
+
+def _sync_threads(monkeypatch):
+    class Inline:
+        def __init__(self, target, **_kw):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr(ypb.threading, "Thread", Inline)
+
+
+def _search_cmd(mem, text: str, monkeypatch) -> list[str]:
+    said, emitted = [], []
+    fake = types.SimpleNamespace(_memory=mem, _say=lambda msg, **kw: said.append((msg, kw)),
+                                 memory_search_ready=types.SimpleNamespace(emit=emitted.append))
+    _sync_threads(monkeypatch)
+    assert ypb.YellowsPixelBuddies._cmd_search(fake, text, text.lower()) is True
+    assert all(kw.get("record_memory") is False for _, kw in said)
+    return [m for m, _ in said] + emitted
+
+
+def test_search_command_replies_through_the_signal(mem, monkeypatch):
+    mem.add_fact("allergic to peanuts")
+    out = _search_cmd(mem, "/search peanuts", monkeypatch)
+    assert len(out) == 1 and "allergic to peanuts" in out[0]
+
+
+def test_search_command_without_words_explains_itself(mem, monkeypatch):
+    out = _search_cmd(mem, "/search the", monkeypatch)
+    assert len(out) == 1 and "/search <words>" in out[0]
+
+
+def test_search_command_survives_a_failing_search(mem, monkeypatch):
+    monkeypatch.setattr(mem, "search_memories", lambda q: (_ for _ in ()).throw(RuntimeError("disk on fire")))
+    out = _search_cmd(mem, "/cari kucing", monkeypatch)
+    assert len(out) == 1 and "jammed" in out[0]
+
+
+@pytest.fixture
+def pet(qapp, monkeypatch):
+    from tests.conftest import shutdown_pet
+    monkeypatch.setattr(ypb.GeminiWorkerThread, "start", lambda self: None)   # build the worker, never run it
+    p = ypb.YellowsPixelBuddies(ypb.SpriteBank(ypb.SPRITES_DIR, 1.0))
+    p._memory.get_api_key = lambda: "test-key"
+    yield p
+    shutdown_pet(p)
+
+
+def _suffix_mode(pet, monkeypatch, text: str):
+    calls = []
+    monkeypatch.setattr(pet._memory, "search_past_sessions", lambda q, **kw: calls.append(kw.get("mode")) or "")
+    pet._gemini_thread = None
+    pet._on_chat_submitted(text)
+    fn = pet._gemini_thread.system_suffix_fn if pet._gemini_thread is not None else None
+    if fn is None:
+        return None
+    fn()
+    return calls[-1]
+
+
+@pytest.mark.slow
+def test_chat_turns_hand_the_worker_the_right_search(pet, monkeypatch):
+    assert _suffix_mode(pet, monkeypatch, "Mochi bit me again lol") == "implicit"
+    assert _suffix_mode(pet, monkeypatch, "what was wrong with my shader?") == "question"
+    assert _suffix_mode(pet, monkeypatch, "do you remember my cat's name?") == "explicit"
+
+
+@pytest.mark.slow
+def test_search_signal_speaks_without_recording(pet, monkeypatch):
+    said = []
+    monkeypatch.setattr(pet, "_say", lambda text, **kw: said.append((text, kw)))
+    pet.memory_search_ready.emit("* Found in my royal archives, minion:\n* Fact: x")
+    assert said == [("* Found in my royal archives, minion:\n* Fact: x", {"force": True, "record_memory": False})]

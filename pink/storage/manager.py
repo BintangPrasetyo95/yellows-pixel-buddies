@@ -2213,13 +2213,18 @@ class MemoryManager:
             log.info("Memory index warm-up skipped: %s", err)
 
     def search_past_sessions(self, query: str, exclude_filenames: set[str] | None = None, max_results: int = 4,
-                             max_files: int | None = None) -> str:
+                             max_files: int | None = None, mode: str = "explicit") -> str:
         """Find older chat turns relevant to ``query`` (prompt-ready text, or "" when nothing is relevant enough).
 
         Uses the FTS5 index; falls back to the plain keyword scan when SQLite has no FTS5 or the index fails.
         ``max_files`` limits the search to the newest N session files (None: all of them).
+        ``mode`` (from past_search_mode in the app): "explicit" for questions about the past; "question" (a
+        question without a past cue) and "implicit" (an ordinary message) use stricter matching, a smaller budget,
+        a "mention only if it fits" header, and never the fallback scan or a wait for the index's first build.
         Call it off the GUI thread (see GeminiWorkerThread.system_suffix_fn).
         """
+        implicit = mode in ("question", "implicit")
+        min_words = memory_index.QUESTION_MIN_WORDS if mode == "question" else None
         if not query or len(query.strip()) < 3:
             return ""
         exclude = set(exclude_filenames) if exclude_filenames else set()
@@ -2227,15 +2232,46 @@ class MemoryManager:
         only = None
         if max_files is not None:
             only = {p.name for p in sessions.session_files(self.sessions_dir)[:max_files]}
+        clean = lambda p: protocol.strip_tags(p, ("anim", "mode", "ghost"))  # noqa: E731
         try:
-            hits = self.index.search(query, exclude_files=exclude, only_files=only, max_results=max_results)
-            return memory_index.format_hits(
-                hits, clean_pink=lambda p: protocol.strip_tags(p, ("anim", "mode", "ghost")))
+            hits = self.index.search(query, exclude_files=exclude, only_files=only, max_results=max_results,
+                                     implicit=implicit, min_words=min_words)
+            return memory_index.format_hits(hits, clean_pink=clean, implicit=implicit)
         except memory_index.IndexUnavailable as err:
             log.debug("Memory index unavailable (%s); using the plain session search.", err)
         except Exception as err:
             log.warning("Memory index search failed (%s); using the plain session search.", err)
+        if implicit:
+            return ""
         return self._search_past_sessions_legacy(query, exclude, max_results, max_files or 200)
+
+    def search_memories(self, query: str, max_results: int = 4) -> tuple[list[dict], list[str]]:
+        """For the user's /search: (matching session turns from every session, matching permanent facts).
+
+        Turns come from the index (explicit rules, the live session included); [] when it is unavailable.
+        Call it off the GUI thread: the first call may build the index.
+        """
+        hits: list[dict] = []
+        try:
+            hits = self.index.search(query, max_results=max_results)
+        except memory_index.IndexUnavailable as err:
+            log.info("/search without the index: %s", err)
+        qwords = memory_index.query_words(query)
+        facts: list[str] = []
+        if qwords and self.facts_path.exists():
+            try:
+                notes = self._load_json(self.facts_path).get("notes", [])
+            except Exception as err:
+                log.debug("search_memories: facts unreadable: %s", err)
+                notes = []
+            for note in notes if isinstance(notes, list) else []:
+                if not isinstance(note, str):
+                    continue
+                tokens = set(memory_index.words(note))
+                tokens |= {v for t in list(tokens) for v in memory_index.variants(t)}
+                if any(t.startswith(v) for w in qwords for v in memory_index.variants(w) for t in tokens):
+                    facts.append(note)
+        return hits, facts
 
     def _search_past_sessions_legacy(self, query: str, exclude_filenames: set[str] | None = None,
                                      max_results: int = 4, max_files: int = 200) -> str:

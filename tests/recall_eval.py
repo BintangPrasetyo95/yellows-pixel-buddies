@@ -160,6 +160,7 @@ class Case:
     expect_none: bool = False           # nothing relevant exists: the output must be empty
     note: str = ""
     reject: tuple[str, ...] = ()        # none of these may appear (an unrelated turn sneaking in)
+    implicit: bool = False              # an ordinary message (Phase E implicit search), not a question
 
 
 CASES: tuple[Case, ...] = (
@@ -196,6 +197,21 @@ CASES: tuple[Case, ...] = (
     Case("adopt_pets", "holdout", "did I adopt any pets?", ("kittens",)),
     Case("urp", "holdout", "remember the URP thing?", ("magenta",)),
     Case("masakan", "holdout", "masakan apa yang kubuat?", ("nasi goreng",)),
+    # --- implicit: ordinary messages (no question) that should / should not pull in an old memory
+    Case("i_shader", "implicit_callback", "ugh the shader is magenta again", ("URP",), implicit=True),
+    Case("i_mochi", "implicit_callback", "Mochi bit me again lol", ("bites everyone",), implicit=True),
+    Case("i_nasi", "implicit_callback", "nasi goreng buatanku enak banget", ("adikku",), implicit=True),
+    Case("i_root_canal", "implicit_callback", "finally booked the root canal appointment", ("tooth 36",),
+         implicit=True),
+    Case("i_rent", "implicit_quiet", "my landlord raised the rent again", expect_none=True, implicit=True,
+         note="novel words, not in the noise pool"),
+    Case("i_octopus", "implicit_quiet", "watching a documentary about octopuses tonight", expect_none=True,
+         implicit=True),
+    Case("i_bus", "implicit_quiet", "the bus was late so I missed breakfast", expect_none=True, implicit=True),
+    Case("i_one_word", "implicit_quiet", "Unity is so slow to open today", expect_none=True, implicit=True,
+         note="one shared rare word ('unity') is not enough for an unasked callback"),
+    Case("i_common", "implicit_quiet", "need help with my code before the meeting", expect_none=True,
+         implicit=True, note="only common words match"),
     # --- out of reach for any keyword index (reported, not targeted by Phase D)
     Case("cross_lang", "cross_language", "kapan aku sakit kepala?", ("headache",)),
     Case("paraphrase", "semantic", "how did that job application go?", ("internship",)),
@@ -221,36 +237,52 @@ def grade(case: Case, output: str) -> bool:
     return all(e.lower() in low for e in case.expect) and not any(r.lower() in low for r in case.reject)
 
 
-def evaluate(search_fn: Callable[[str], str], gate_fn: Callable[[str], bool] | None = None) -> list[Result]:
+def evaluate(search_fn: Callable[[str], str], gate_fn: Callable[[str], bool] | None = None,
+             implicit_fn: Callable[[str], str] | None = None) -> list[Result]:
+    """``implicit_fn`` scores the implicit cases (skipped when None, e.g. for the old search, which has none)."""
     out = []
     for c in CASES:
-        text = search_fn(c.query) or ""
+        if c.implicit and implicit_fn is None:
+            continue
+        text = ((implicit_fn if c.implicit else search_fn)(c.query)) or ""
         out.append(Result(c, grade(c, text), bool(gate_fn(c.query)) if gate_fn else True, text))
     return out
 
 
-def summary(results: list[Result], label: str) -> list[str]:
-    targeted = [r for r in results if r.case.category not in KEYWORD_LIMIT]
-    beyond = [r for r in results if r.case.category in KEYWORD_LIMIT]
-    answerable = [r for r in results if not r.case.expect_none]
-    return [f"{label}: found {sum(r.found for r in targeted)}/{len(targeted)} keyword-reachable cases, "
-            f"{sum(r.found for r in beyond)}/{len(beyond)} beyond-keyword; "
-            f"end to end with today's gate {sum(r.found and r.gated for r in answerable)}/{len(answerable)} "
-            f"answerable"]
+def summary(results: list[Result], label: str, gate_label: str | None = None) -> list[str]:
+    questions = [r for r in results if not r.case.implicit]
+    targeted = [r for r in questions if r.case.category not in KEYWORD_LIMIT]
+    beyond = [r for r in questions if r.case.category in KEYWORD_LIMIT]
+    answerable = [r for r in questions if not r.case.expect_none]
+    line = (f"{label}: found {sum(r.found for r in targeted)}/{len(targeted)} keyword-reachable questions, "
+            f"{sum(r.found for r in beyond)}/{len(beyond)} beyond-keyword")
+    if gate_label:      # only meaningful when the gate leads straight to this search (the old setup)
+        line += (f"; end to end with {gate_label} "
+                 f"{sum(r.found and r.gated for r in answerable)}/{len(answerable)} answerable")
+    lines = [line]
+    implicit = [r for r in results if r.case.implicit]
+    if implicit:
+        lines.append(f"implicit search on ordinary messages: {sum(r.found for r in implicit)}/{len(implicit)} "
+                     f"(callbacks made + ordinary messages left alone)")
+    return lines
 
 
 def report(results: list[Result], baseline: list[Result] | None = None) -> str:
-    """One row per case. With ``baseline`` (the old search), both columns are shown."""
+    """One row per case. With ``baseline`` (the old search + old gate), both columns are shown."""
+    old_by_id = {r.case.id: r for r in baseline or []}
     head = f"{'case':<17} {'category':<17} " + (f"{'old':<5} " if baseline else "") + f"{'found':<6} {'gated':<6} note"
     rows = [head]
-    for i, r in enumerate(results):
-        old = (f"{'yes' if baseline[i].found else 'NO':<5} " if baseline else "")
+    for r in results:
+        old = ""
+        if baseline:
+            o = old_by_id.get(r.case.id)
+            old = f"{('yes' if o.found else 'NO') if o else '-':<5} "
         rows.append(f"{r.case.id:<17} {r.case.category:<17} {old}{'yes' if r.found else 'NO':<6} "
                     f"{'yes' if r.gated else 'no':<6} {r.case.note}")
     rows.append("")
     if baseline:
-        rows += summary(baseline, "old regex search")
-    rows += summary(results, "search_past_sessions")
+        rows += summary(baseline, "old regex search", "the old _PAST_CUES gate")
+    rows += summary(results, "search_past_sessions (explicit)")
     return "\n".join(rows)
 
 
@@ -261,14 +293,34 @@ def main() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="pink_recall_eval_"))
     os.environ["PINK_DATA_DIR"] = str(tmp)           # before any app import: never touch real memory/
     from pink.storage.manager import MemoryManager
-    from yellows_pixel_buddies import wants_past_session_search
+    from takeover_gate import TurnOrigin
+    from yellows_pixel_buddies import past_search_mode, wants_past_session_search
 
     mem = MemoryManager(tmp)
     build_corpus(mem.sessions_dir)
+    mem.index.sync()
     old = evaluate(lambda q: mem._search_past_sessions_legacy(q, {mem.session_file.name}), wants_past_session_search)
-    new = evaluate(mem.search_past_sessions, wants_past_session_search)
-    mem.close_index()
+    new = evaluate(mem.search_past_sessions, lambda q: past_search_mode(q, TurnOrigin.TYPED) is not None,
+                   implicit_fn=lambda q: mem.search_past_sessions(q, mode="implicit"))
     print(report(new, baseline=old))
+    print(end_to_end_line(mem, past_search_mode, TurnOrigin.TYPED))
+    mem.close_index()
+
+
+def end_to_end(mem, mode_fn, origin) -> list[Result]:
+    """Each question through the app's real routing: the search past_search_mode picks (explicit, implicit, none)."""
+    def routed(q: str) -> str:
+        mode = mode_fn(q, origin)
+        return mem.search_past_sessions(q, mode=mode) if mode else ""
+    return [r for r in evaluate(routed) if not r.case.implicit]
+
+
+def end_to_end_line(mem, mode_fn, origin) -> str:
+    res = [r for r in end_to_end(mem, mode_fn, origin) if not r.case.expect_none]
+    reachable = [r for r in res if r.case.category not in KEYWORD_LIMIT]
+    return (f"end to end, typed questions routed by past_search_mode: {sum(r.found for r in reachable)}/"
+            f"{len(reachable)} keyword-reachable answerable (misses: "
+            f"{', '.join(r.case.id for r in reachable if not r.found) or 'none'})")
 
 
 if __name__ == "__main__":

@@ -248,3 +248,82 @@ def test_concurrent_searches_and_appends(mem, sdir):
     assert not errors
     mem.search_past_sessions("owls")
     assert mem.index._connect().execute("SELECT count(*) FROM turns").fetchone()[0] == 41
+
+
+# --- implicit / question modes (Phase E) ---------------------------------------------------------------------
+
+def _two_turn_corpus(sdir):
+    _write_jsonl(sdir / "session_20261001_090000.jsonl",
+                 _msg("my cat Mochi knocked the vase off the shelf", "* Mochi is a menace, mew."),
+                 _msg("unrelated chatter about lunch"))
+
+
+def test_implicit_search_never_waits_for_the_first_build(mem, sdir):
+    _two_turn_corpus(sdir)
+    assert not mem.index.ready
+    assert mem.search_past_sessions("Mochi knocked the vase again", mode="implicit") == ""
+    assert not mem.index.ready                           # it did not build the index either
+    mem.index.sync()
+    assert "vase" in mem.search_past_sessions("Mochi knocked the vase again", mode="implicit")
+
+
+def test_implicit_search_does_not_block_while_the_index_is_busy(mem, sdir):
+    _two_turn_corpus(sdir)
+    mem.index.sync()
+    held, release = threading.Event(), threading.Event()
+
+    def hold_lock():
+        with mem.index._lock:
+            held.set()
+            release.wait(5)
+
+    t = threading.Thread(target=hold_lock)
+    t.start()
+    held.wait(5)
+    try:
+        import time
+        start = time.monotonic()
+        assert mem.search_past_sessions("Mochi knocked the vase again", mode="implicit") == ""
+        assert time.monotonic() - start < 1.0
+    finally:
+        release.set()
+        t.join()
+
+
+def test_implicit_search_never_uses_the_fallback(mem, sdir, monkeypatch):
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(I.sqlite3, "connect", lambda *a, **k: _NoFts5Connection(real_connect(*a, **k)))
+    f = sdir / "session_20261001_090000.json"
+    f.write_text(json.dumps({"messages": [_msg("pancake recipe please", "* Flour, eggs." + "x" * 120)]}),
+                 encoding="utf-8")
+    assert mem.search_past_sessions("pancake recipe tonight", mode="implicit") == ""
+    assert "pancake recipe" in mem.search_past_sessions("pancake recipe")        # explicit still falls back
+
+
+def test_implicit_needs_two_matched_words_question_needs_one(mem, sdir):
+    _two_turn_corpus(sdir)
+    mem.index.sync()
+    assert mem.search_past_sessions("Mochi is asleep", mode="implicit") == ""     # one shared word only
+    assert "vase" in mem.search_past_sessions("how is Mochi?", mode="question")
+    assert "vase" in mem.search_past_sessions("Mochi broke the vase", mode="implicit")
+
+
+def test_implicit_skips_music_and_event_turns(mem, sdir):
+    _write_jsonl(sdir / "session_20261001_090000.jsonl",
+                 _msg("[Music played: Mili - Rubber Human]", "* Mili again?"))
+    mem.index.sync()
+    assert mem.search_past_sessions("Mili Rubber Human is stuck in my head", mode="implicit") == ""
+    assert "Rubber Human" in mem.search_past_sessions("Mili Rubber Human")
+
+
+def test_implicit_output_is_smaller_and_says_mention_only_if_it_fits(mem, sdir):
+    for i in range(3):                     # rare words: in at most max(3, 0.5%) turns
+        _write_jsonl(sdir / f"session_202610{i + 1:02d}_090000.jsonl",
+                     _msg(f"zebra crossing incident {i} " + "words " * 50, "* " + "mew " * 50))
+    for i in range(20):                    # filler, so the corpus isn't only the three hits
+        _write_jsonl(sdir / f"session_202609{i + 1:02d}_090000.jsonl", _msg(f"filler chat {i}"))
+    mem.index.sync()
+    out = mem.search_past_sessions("another zebra crossing incident", mode="implicit")
+    assert out.startswith(I.IMPLICIT_HEADER)
+    assert len(out) <= I.IMPLICIT_OUTPUT_BUDGET
+    assert sum(1 for line in out.splitlines() if line.startswith("- ")) <= I.IMPLICIT_MAX_RESULTS

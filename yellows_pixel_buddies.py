@@ -160,6 +160,7 @@ import privacy
 import takeover_controller
 from pink.ai import prompt_builder, protocol
 from pink.storage import actions as memory_actions
+from pink.storage import index as memory_index
 from pink.storage import sessions
 from pink.storage import manager as memory_manager
 from pink.storage.manager import (  # noqa: F401 - re-exported for callers/tests (plan 8.7)
@@ -6040,8 +6041,63 @@ _PAST_CUES = re.compile(
 
 
 def wants_past_session_search(text: str) -> bool:
-    """Only questions about the past search old session files (REVIEW M21)."""
+    """Questions about the past ("remember...?", "kemarin...") get the explicit past-session search (REVIEW M21)."""
     return bool(_PAST_CUES.search(text or ""))
+
+
+# Origins whose text is the user's own words: these may also get the implicit memory search on every message.
+# Anything else (shop, slash, app-built image prompts, answers to Pink's questions, ambient) never does.
+IMPLICIT_SEARCH_ORIGINS = frozenset({takeover_gate.TurnOrigin.TYPED, takeover_gate.TurnOrigin.VOICE})
+
+
+_QUESTION_START = re.compile(
+    r"^\s*(?:what|when|where|which|who|why|how|did|do|does|is|are|was|were|can|could|"
+    r"apa|kapan|siapa|dimana|di\s+mana|kenapa|gimana|bagaimana|berapa)\b", re.IGNORECASE)
+
+
+def is_question(text: str) -> bool:
+    return (text or "").rstrip().endswith("?") or bool(_QUESTION_START.match(text or ""))
+
+
+def past_search_mode(text: str, origin: "takeover_gate.TurnOrigin") -> str | None:
+    """How a chat turn searches older sessions (MemoryManager.search_past_sessions ``mode``):
+    "explicit" - a question about the past ("remember...", "kemarin..."), any origin, may fall back to the plain scan;
+    "question" - the user's own question without a past cue: strict index search, one matched rare word is enough;
+    "implicit" - any other typed/spoken message: strict index search, may well find nothing;
+    None       - no search (shop, slash, image prompts, answers to Pink's questions, ambient)."""
+    if wants_past_session_search(text):
+        return "explicit"
+    if origin in IMPLICIT_SEARCH_ORIGINS and not (text or "").lstrip().startswith(("/", "[")):
+        return "question" if is_question(text) else "implicit"
+    return None
+
+
+def format_memory_search_reply(query: str, hits: list[dict], facts: list[str], max_facts: int = 3) -> str:
+    """Pink's bubble for /search: matching facts and old turns, short lines, local only (never sent to Gemini)."""
+    def clip(s: str, n: int) -> str:
+        s = re.sub(r"\s+", " ", s or "").strip()
+        return s if len(s) <= n else s[: n - 3].rstrip() + "..."
+
+    lines = []
+    for note in facts[:max_facts]:
+        lines.append(f"* Fact: {clip(note, 110)}")
+    for h in hits:
+        try:
+            day = datetime.datetime.fromisoformat(h.get("ts", "")).strftime("%b %d")
+        except (TypeError, ValueError):
+            day = "??"
+        if h.get("kind") == "sight" and h.get("seen"):
+            lines.append(f"* [{day}] I saw: {clip(h['seen'], 100)}")
+            continue
+        pink = protocol.strip_tags(h.get("pink", ""), ("anim", "mode", "ghost")).strip().lstrip("* ").strip()
+        line = f"* [{day}] You: \"{clip(h.get('user', ''), 70)}\""
+        if pink:
+            line += f" / Me: \"{clip(pink, 60)}\""
+        lines.append(line)
+    if not lines:
+        return (f"* Nothing about \"{clip(query, 40)}\" in my logs.\n"
+                "* Either it never happened, or you're making things up, minion!")
+    return "* Found in my royal archives, minion:\n" + "\n".join(lines)
 
 
 class GeminiWorkerThread(QThread):
@@ -8521,7 +8577,7 @@ class CodebaseStateProvider:
             "  2. AI Companion & Dialogue: Multi-turn Gemini AI chat, double dialogue (Ghost Spirit vs Doll Vessel bickering), Ghost Takeover Mode ([mode: ghost]), screen vision OCR/window reactions, GSMTC music reactions.",
             "  3. Memory & Productivity: 2-day temp facts ([add_temp_fact]), permanent facts ([add_fact]), 30-day reminders ([add_reminder]), target milestones & royal goal coaching ([add_goal], P$ rewards), countdown timers ([set_timer]) & alarms ([set_alarm]), hardware thermal monitor (/vitals).",
             "  4. Deltarune Sanctuary Boutique (shop_window.py): Dark Dollars (P$) wallet, item catalog (Ribbon, Knife, Yogurt Mushroom, Tea), GUI editors for goals, alarms, and facts.",
-            "  5. Slash Commands: /features, /codebase, /help, /goals, /goal, /tempfacts, /tempfact, /facts, /timer, /alarm, /vitals, /coach, /scale.",
+            "  5. Slash Commands: /features, /codebase, /help, /goals, /goal, /tempfacts, /tempfact, /facts, /search, /timer, /alarm, /vitals, /coach, /scale.",
             self.get_latest_release_highlights(),
             "- PERSONA INSTRUCTION FOR CODEBASE & FEATURES:",
             "  * Answer questions about your features, abilities, version, branch, and code with complete accuracy and proud tsundere flair!",
@@ -8560,7 +8616,7 @@ class CodebaseStateProvider:
         return (
             "* BEHOLD MY ROYAL CAPABILITIES, MINION! [anim: peace_sign]\n"
             "* 1. PHYSICS: Taskbar walk, multi-monitor ledges, ballistic cursor jumps, drag/throw gravity, cat bombs & soot burns!\n"
-            "* 2. MEMORY: 2-day temp facts (/tempfacts), permanent core facts (/facts), 30-day reminders (/reminders).\n"
+            "* 2. MEMORY: 2-day temp facts (/tempfacts), permanent core facts (/facts), 30-day reminders (/reminders), searchable chat logs (/search).\n"
             "* 3. COACHING & GOALS: Milestone tracking (/goals), royal/gentle coaching (/coach), P$ rewards upon completion!\n"
             "* 4. PRODUCTIVITY: Timers (/timer 15m tea), scheduled alarms (/alarm 08:00 AM), thermal monitor (/vitals).\n"
             "* 5. PERCEPTION: Native app awareness (Photoshop, Paint, games, browser tabs), GSMTC music listening, vision peeking.\n"
@@ -8578,6 +8634,7 @@ class CodebaseStateProvider:
             "* /goals, /goal <text> - Milestone board & royal coaching\n"
             "* /tempfacts, /tempfact <text> - Active 2-day situational notes\n"
             "* /facts, /fact <text> - Permanent memory core\n"
+            "* /search <words> (or /cari) - Dig through my old chat logs & facts\n"
             "* /timer <dur> <label>, /alarm <time> - Active alerts\n"
             "* /coach <royal|gentle|snooze> - Switch coaching style\n"
             "* /scale <pet> [box] - Change sprite & dialogue display scale"
@@ -8588,6 +8645,7 @@ class YellowsPixelBuddies(QWidget):
     """A sprite-sized, frameless, translucent, always-on-top window that walks on the taskbar."""
 
     memory_error = pyqtSignal(str, str)   # (corrupt file, backup) - emitted from any thread (REVIEW C6)
+    memory_search_ready = pyqtSignal(str)  # /search reply, emitted from its worker thread
 
     def __init__(self, bank: SpriteBank, font_family: str = "Determination") -> None:
         # Qt.Tool                     -> no taskbar button / Alt-Tab entry
@@ -8666,6 +8724,7 @@ class YellowsPixelBuddies(QWidget):
         self._voice_mode_tray_action: QAction | None = None
         self._memory = MemoryManager(USER_DATA_DIR, legacy_dir=LEGACY_DATA_DIR)
         self.memory_error.connect(self._on_memory_error)
+        self.memory_search_ready.connect(lambda reply: self._say(reply, force=True, record_memory=False))
         self._memory.on_store_corrupt = lambda path, backup: self.memory_error.emit(str(path), str(backup or ""))
         for _p, _b in self._memory.store.blocked().items():   # found corrupt while loading, before we listened
             QTimer.singleShot(4000, lambda p=str(_p), b=str(_b or ""): self._on_memory_error(p, b))
@@ -10953,10 +11012,21 @@ RULES:
         chat_commands.Command("clear_timers", lambda clean_input, lower_input: lower_input in ("/clear_timers", "/clear_alarms"), "_cmd_clear_timers"),
         chat_commands.Command("alarms_ui", lambda clean_input, lower_input: lower_input in ("/alarms_ui", "/timers_ui", "/manage_alarms", "/manage_timers"), "_cmd_alarms_ui"),
         chat_commands.Command("facts", lambda clean_input, lower_input: lower_input in ("/facts", "/fact"), "_cmd_facts"),
+        chat_commands.Command("search", lambda clean_input, lower_input: lower_input == "/search"
+                              or lower_input.startswith(("/search ", "/cari ")) or lower_input == "/cari", "_cmd_search"),
         chat_commands.Command("question", lambda clean_input, lower_input: lower_input in ("/question", "/ask", "/ask_question") or lower_input.startswith(("/question ", "/ask ")) or lower_input in ("ask me a question", "ask me something", "ask a question"), "_cmd_question"),
         chat_commands.Command("token_query", lambda clean_input, lower_input: is_token_query(clean_input), "_cmd_token_query"),
         chat_commands.Command("do", lambda clean_input, lower_input: lower_input.startswith(("/do ", "/takeover ", "/act ", "/cursor ")), "_cmd_do"),
     ])
+
+    @staticmethod
+    def _resolve_turn_origin(origin: "takeover_gate.TurnOrigin | str | None", is_direct_drop: bool,
+                             text: str) -> "takeover_gate.TurnOrigin":
+        if origin:
+            return takeover_gate.TurnOrigin(origin)
+        if is_direct_drop or text.startswith("["):
+            return takeover_gate.TurnOrigin.IMAGE      # app-built prompt, not the user's own words
+        return takeover_gate.TurnOrigin.TYPED
 
     def _on_chat_submitted(
         self,
@@ -11313,12 +11383,14 @@ RULES:
                 "- If the user asks about an event or exact minute that is NOT in the logs, DO NOT GUESS OR INVENT IT. Honestly state in your sassy way that it's not in your logs!"
             )
 
-        # On-demand search through older sessions, only when the user asks about the past, and on the worker
-        # thread: it parses old session files and used to run on the GUI thread for every chat (REVIEW M21).
+        # Search older sessions on the worker thread (REVIEW M21): explicitly for questions about the past, implicitly
+        # (strict, index only) for the user's own messages, so Pink can make callbacks nobody asked for.
         past_search_fn = None
-        if wants_past_session_search(text):
+        search_mode = past_search_mode(text, self._resolve_turn_origin(origin, is_direct_drop, text))
+        if search_mode:
             mem, inc = self._memory, set(included_files)
-            past_search_fn = lambda q=text: mem.search_past_sessions(q, exclude_filenames=inc)  # noqa: E731
+            past_search_fn = lambda q=text, m=search_mode: mem.search_past_sessions(  # noqa: E731
+                q, exclude_filenames=inc, mode=m)
 
         ambient_ctx = self._memory.get_recent_ambient_context(max_items=3, max_age_s=120)
         if ambient_ctx:
@@ -11398,12 +11470,7 @@ RULES:
         if persona_hint:
             system_inst += f"\n\n{persona_hint}"
         had_visual = bool(see_screen or attached_image_b64)
-        if origin:
-            turn_origin = takeover_gate.TurnOrigin(origin)
-        elif is_direct_drop or text.startswith("["):
-            turn_origin = takeover_gate.TurnOrigin.IMAGE   # app-built prompt, not the user's own words
-        else:
-            turn_origin = takeover_gate.TurnOrigin.TYPED
+        turn_origin = self._resolve_turn_origin(origin, is_direct_drop, text)
         # Spawn background worker thread
         self._gemini_thread = GeminiWorkerThread(
             api_key=api_key,
@@ -11465,6 +11532,32 @@ RULES:
             self._say(reply, force=True, record_memory=True)
             return True
         return False
+
+    def _cmd_search(self, clean_input: str, lower_input: str) -> bool:
+        """/search <words> (/cari): look through old chats and facts. Runs off the GUI thread (the first call may
+        build the index); the reply comes back through memory_search_ready. Local only, and not recorded, so
+        results never end up in the session file (and in later searches)."""
+        query = clean_input.split(" ", 1)[1].strip() if " " in clean_input.strip() else ""
+        if not memory_index.query_words(query):
+            self._say("* Search for WHAT, minion? Give me real words: /search <words>", force=True,
+                      record_memory=False)
+            return True
+        mem, signal = self._memory, self.memory_search_ready
+
+        def work() -> None:
+            try:
+                hits, facts = mem.search_memories(query)
+                reply = format_memory_search_reply(query, hits, facts)
+            except Exception as err:   # noqa: BLE001 - never let a search failure go unanswered
+                log.warning("/search failed: %s", err)
+                reply = "* My memory logs jammed... try again in a moment, minion."
+            try:
+                signal.emit(reply)
+            except RuntimeError:      # the pet was closed while searching
+                pass
+
+        threading.Thread(target=work, name="memory-search", daemon=True).start()
+        return True
 
     def _cmd_tempfact(self, clean_input: str, lower_input: str) -> bool:
         tf_content = clean_input.split(" ", 1)[1].strip()

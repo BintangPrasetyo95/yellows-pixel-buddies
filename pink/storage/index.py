@@ -43,6 +43,19 @@ TEXT_LIMIT = 240              # chars per user/pink line in results (the old sea
 CONTEXT_LIMIT = 140
 OUTPUT_BUDGET = 2400          # total chars of results injected into a prompt
 
+# Implicit mode: the search runs on every typed/voice message, not only on "remember when...?" questions, so it
+# must stay quiet unless a turn is clearly about the same thing. A hit needs an exact rare-word match, >= 2 matched
+# query words and >= 35% of the query's weight. On a replay of 200 real typed messages (2026-12-04) that injected
+# memories into 26% of messages, ~620 chars each (stricter: 16% at 0.5 coverage; looser: 34% with no minimum).
+IMPLICIT_KINDS = frozenset({"chat", "sight"})   # music/event turns are app-generated, rarely what a callback wants
+IMPLICIT_MIN_COVERAGE = 0.35
+IMPLICIT_MIN_WORDS = 2        # informative query words a hit must match
+# A question without a past cue ("what was wrong with my shader?") uses the implicit rules with 1 matched word.
+# Replay: overall injection 28% -> 32% of typed messages; eval questions answered end to end 10/16 -> 16/16.
+QUESTION_MIN_WORDS = 1
+IMPLICIT_MAX_RESULTS = 3
+IMPLICIT_OUTPUT_BUDGET = 1200
+
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
 
 # Words that describe the act of remembering, filler, and time words (time filters may come later).
@@ -139,6 +152,11 @@ class MemoryIndex:
         self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
         self._unavailable_reason = ""
+        self._ready = False         # set once a sync has completed; implicit searches never wait for the first build
+
+    @property
+    def ready(self) -> bool:
+        return self._ready
 
     # --- connection -------------------------------------------------------------------------------------------
 
@@ -254,6 +272,7 @@ class MemoryIndex:
                 conn = self._connect()
                 self._sync(conn)
                 conn.commit()
+            self._ready = True
 
     def _sync(self, conn: sqlite3.Connection) -> None:
         known = {row[0]: row[1:] for row in conn.execute("SELECT name, size, mtime_ns, offset, next_seq FROM files")}
@@ -338,11 +357,31 @@ class MemoryIndex:
     # --- search -----------------------------------------------------------------------------------------------
 
     def search(self, query: str, exclude_files: Iterable[str] = (), only_files: Optional[Iterable[str]] = None,
-               max_results: int = 4, now: Optional[datetime.datetime] = None) -> list[dict]:
-        """Best matching turns (dicts with file, seq, ts, kind, user, pink, seen, score, context)."""
+               max_results: int = 4, now: Optional[datetime.datetime] = None, implicit: bool = False,
+               min_words: Optional[int] = None) -> list[dict]:
+        """Best matching turns (dicts with file, seq, ts, kind, user, pink, seen, score, context).
+
+        ``implicit``: the query is an ordinary message or a question with no past cue. Stricter matching
+        (IMPLICIT_*; ``min_words`` overrides IMPLICIT_MIN_WORDS), and [] instead of waiting while the index is
+        being built or synced elsewhere.
+        """
         qwords = query_words(query)
         if not qwords:
             return []
+        if implicit:
+            if not self._ready or not self._lock.acquire(blocking=False):
+                return []
+            try:
+                return self._search(qwords, exclude_files, only_files, min(max_results, IMPLICIT_MAX_RESULTS),
+                                    now, implicit=True,
+                                    min_words=IMPLICIT_MIN_WORDS if min_words is None else min_words)
+            finally:
+                self._lock.release()
+        with self._lock:
+            return self._search(qwords, exclude_files, only_files, max_results, now, implicit=False, min_words=0)
+
+    def _search(self, qwords: list[str], exclude_files: Iterable[str], only_files: Optional[Iterable[str]],
+                max_results: int, now: Optional[datetime.datetime], implicit: bool, min_words: int) -> list[dict]:
         with self._lock:
             self.sync()
             conn = self._connect()
@@ -382,7 +421,11 @@ class MemoryIndex:
                 # "every" must not vouch for a turn that only says "everyone".
                 tokens = set(tset)
                 distinctive = any(df <= rare_df and not word_variants[w].isdisjoint(tokens) for w, _, df in hit_words)
-                if coverage < MIN_COVERAGE and not distinctive:
+                if implicit:
+                    if (not distinctive or kind not in IMPLICIT_KINDS or coverage < IMPLICIT_MIN_COVERAGE
+                            or len(hit_words) < min_words):
+                        continue
+                elif coverage < MIN_COVERAGE and not distinctive:
                     continue
                 score = (-bm25) * coverage * _recency(ts, now)
                 scored.append({"id": rid, "file": file, "seq": seq, "ts": ts, "kind": kind, "user": user,
@@ -418,11 +461,17 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
 
-def format_hits(hits: list[dict], clean_pink=lambda s: s) -> str:
-    """Prompt text for search results, same header as the old search. Stays within OUTPUT_BUDGET chars."""
+EXPLICIT_HEADER = "RELEVANT PAST MEMORIES FOUND FROM OLDER SESSIONS:"
+IMPLICIT_HEADER = ("POSSIBLY RELATED OLDER MEMORIES (from earlier sessions, found by keyword). Mention one only if "
+                   "it genuinely fits what the user just said; never force a callback, and never say you searched:")
+
+
+def format_hits(hits: list[dict], clean_pink=lambda s: s, implicit: bool = False) -> str:
+    """Prompt text for search results. Stays within OUTPUT_BUDGET (IMPLICIT_OUTPUT_BUDGET) chars."""
     if not hits:
         return ""
-    lines = ["RELEVANT PAST MEMORIES FOUND FROM OLDER SESSIONS:"]
+    budget = IMPLICIT_OUTPUT_BUDGET if implicit else OUTPUT_BUDGET
+    lines = [IMPLICIT_HEADER if implicit else EXPLICIT_HEADER]
     used = len(lines[0])
 
     def describe(t: dict, limit: int) -> str:
@@ -441,7 +490,7 @@ def format_hits(hits: list[dict], clean_pink=lambda s: s) -> str:
         if ctx and ctx.get("kind") == "chat":
             block.append(f"  (just before) {describe(ctx, CONTEXT_LIMIT)}")
         size = sum(len(b) + 1 for b in block)
-        if used + size > OUTPUT_BUDGET:
+        if used + size > budget:
             break
         lines.extend(block)
         used += size
