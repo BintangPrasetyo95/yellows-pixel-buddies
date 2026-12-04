@@ -23,6 +23,7 @@ from typing import Any
 
 import privacy
 from pink.ai import protocol
+from pink.storage import index as memory_index
 from pink.storage import sessions
 from pink.storage.json_store import JsonStore, StoreCorrupt
 from pink.text.intents import evaluate_goal_value, parse_clock_time, parse_target_date
@@ -86,6 +87,9 @@ class MemoryManager:
         self.day_first_dates: bool = False
         self.memory_dir = data_dir / "memory"
         self.sessions_dir = self.memory_dir / "sessions"
+        # Created here, not lazily: the warm-up, chat-worker and /search threads must share one instance (and its
+        # lock and ready flag). Constructing it opens nothing; the database is opened on first use.
+        self._index = memory_index.MemoryIndex(self.memory_dir / memory_index.INDEX_FILENAME, self.sessions_dir)
         self.config_path = self.memory_dir / "config.json"
         self.env_path = data_dir / ".env"
         self.facts_path = self.memory_dir / "facts.json"
@@ -2190,11 +2194,87 @@ class MemoryManager:
         overview, _ = self.get_recent_sessions_overview(max_days=2, max_sessions=6)
         return overview
 
+    @property
+    def index(self) -> memory_index.MemoryIndex:
+        """The session search index (memory/memory_index.sqlite3, a rebuildable cache). Opened on first use."""
+        return self._index
+
+    def close_index(self) -> None:
+        idx = getattr(self, "_index", None)
+        if idx is not None:
+            idx.close()
+
+    def warm_index(self) -> None:
+        """Build/sync the index ahead of the first question. Safe on any thread; never raises."""
+        try:
+            self.index.sync()
+        except Exception as err:
+            log.info("Memory index warm-up skipped: %s", err)
+
     def search_past_sessions(self, query: str, exclude_filenames: set[str] | None = None, max_results: int = 4,
-                             max_files: int = 200) -> str:
-        """Search the newest ``max_files`` older session files for keywords when the user asks about past events.
+                             max_files: int | None = None, mode: str = "explicit") -> str:
+        """Find older chat turns relevant to ``query`` (prompt-ready text, or "" when nothing is relevant enough).
+
+        Uses the FTS5 index; falls back to the plain keyword scan when SQLite has no FTS5 or the index fails.
+        ``max_files`` limits the search to the newest N session files (None: all of them).
+        ``mode`` (from past_search_mode in the app): "explicit" for questions about the past; "question" (a
+        question without a past cue) and "implicit" (an ordinary message) use stricter matching, a smaller budget,
+        a "mention only if it fits" header, and never the fallback scan or a wait for the index's first build.
         Call it off the GUI thread (see GeminiWorkerThread.system_suffix_fn).
         """
+        implicit = mode in ("question", "implicit")
+        min_words = memory_index.QUESTION_MIN_WORDS if mode == "question" else None
+        if not query or len(query.strip()) < 3:
+            return ""
+        exclude = set(exclude_filenames) if exclude_filenames else set()
+        exclude.add(self.session_file.name)
+        only = None
+        if max_files is not None:
+            only = {p.name for p in sessions.session_files(self.sessions_dir)[:max_files]}
+        clean = lambda p: protocol.strip_tags(p, ("anim", "mode", "ghost"))  # noqa: E731
+        try:
+            hits = self.index.search(query, exclude_files=exclude, only_files=only, max_results=max_results,
+                                     implicit=implicit, min_words=min_words)
+            return memory_index.format_hits(hits, clean_pink=clean, implicit=implicit)
+        except memory_index.IndexUnavailable as err:
+            log.debug("Memory index unavailable (%s); using the plain session search.", err)
+        except Exception as err:
+            log.warning("Memory index search failed (%s); using the plain session search.", err)
+        if implicit:
+            return ""
+        return self._search_past_sessions_legacy(query, exclude, max_results, max_files or 200)
+
+    def search_memories(self, query: str, max_results: int = 4) -> tuple[list[dict], list[str]]:
+        """For the user's /search: (matching session turns from every session, matching permanent facts).
+
+        Turns come from the index (explicit rules, the live session included); [] when it is unavailable.
+        Call it off the GUI thread: the first call may build the index.
+        """
+        hits: list[dict] = []
+        try:
+            hits = self.index.search(query, max_results=max_results)
+        except memory_index.IndexUnavailable as err:
+            log.info("/search without the index: %s", err)
+        qwords = memory_index.query_words(query)
+        facts: list[str] = []
+        if qwords and self.facts_path.exists():
+            try:
+                notes = self._load_json(self.facts_path).get("notes", [])
+            except Exception as err:
+                log.debug("search_memories: facts unreadable: %s", err)
+                notes = []
+            for note in notes if isinstance(notes, list) else []:
+                if not isinstance(note, str):
+                    continue
+                tokens = set(memory_index.words(note))
+                tokens |= {v for t in list(tokens) for v in memory_index.variants(t)}
+                if any(t.startswith(v) for w in qwords for v in memory_index.variants(w) for t in tokens):
+                    facts.append(note)
+        return hits, facts
+
+    def _search_past_sessions_legacy(self, query: str, exclude_filenames: set[str] | None = None,
+                                     max_results: int = 4, max_files: int = 200) -> str:
+        """The pre-index search: whole-word regex over the newest ``max_files`` files, newest hits first."""
         if not query or len(query.strip()) < 3:
             return ""
 

@@ -201,11 +201,12 @@ def test_router_first_match_wins_and_can_fall_through():
 def test_pet_command_table_is_complete():
     import yellows_pixel_buddies as ypb
     table = ypb.YellowsPixelBuddies._SLASH_COMMANDS
-    assert len(table.commands) == 44
+    assert len(table.commands) == 45
     for cmd in table.commands:
         assert callable(getattr(ypb.YellowsPixelBuddies, cmd.handler)), cmd.handler
     m = lambda text: table.match(text, text.lower()).name   # noqa: E731
     assert m("/name Bob") == "name" and m("/do open notepad") == "do" and m("/timers") == "timers"
+    assert m("/search shader bug") == "search" and m("/cari ujian") == "search"
     assert table.match("hello pink", "hello pink") is None
 
 
