@@ -87,6 +87,9 @@ class MemoryManager:
         self.day_first_dates: bool = False
         self.memory_dir = data_dir / "memory"
         self.sessions_dir = self.memory_dir / "sessions"
+        # Created here, not lazily: the warm-up, chat-worker and /search threads must share one instance (and its
+        # lock and ready flag). Constructing it opens nothing; the database is opened on first use.
+        self._index = memory_index.MemoryIndex(self.memory_dir / memory_index.INDEX_FILENAME, self.sessions_dir)
         self.config_path = self.memory_dir / "config.json"
         self.env_path = data_dir / ".env"
         self.facts_path = self.memory_dir / "facts.json"
@@ -2193,12 +2196,8 @@ class MemoryManager:
 
     @property
     def index(self) -> memory_index.MemoryIndex:
-        """The session search index (memory/memory_index.sqlite3, a rebuildable cache). Opened lazily."""
-        idx = getattr(self, "_index", None)
-        if idx is None:
-            idx = self._index = memory_index.MemoryIndex(self.memory_dir / memory_index.INDEX_FILENAME,
-                                                         self.sessions_dir)
-        return idx
+        """The session search index (memory/memory_index.sqlite3, a rebuildable cache). Opened on first use."""
+        return self._index
 
     def close_index(self) -> None:
         idx = getattr(self, "_index", None)
