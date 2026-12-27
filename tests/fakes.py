@@ -16,7 +16,7 @@ import os_interop as _real
 RECORDED = (
     "move_mouse", "smooth_move_mouse", "click_mouse", "scroll_mouse", "set_cursor_pos",
     "type_text", "press_key", "hotkey", "key_down", "key_up",
-    "focus_window", "launch_or_focus", "trigger_panic_abort", "reanchor_automated_cursor",
+    "focus_window", "launch_or_focus", "open_url", "trigger_panic_abort", "reanchor_automated_cursor",
     "set_window_input_transparent", "set_window_exclude_from_capture",
 )
 

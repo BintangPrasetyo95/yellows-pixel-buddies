@@ -23,6 +23,7 @@ from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Generator, List, NamedTuple, Optional, Protocol, Tuple
+from urllib.parse import urlsplit
 
 log = logging.getLogger("yellows_pixel_buddies.os_interop")
 
@@ -1112,6 +1113,29 @@ def launch_or_focus(query: str, uri_fallback: Optional[str] = None, use_start_me
             log.warning("Start menu launch failed for '%s': %s", query, e)
 
     return None
+
+
+def open_url(url: str) -> bool:
+    """Open an https address in the default browser. Refuses anything else, and never logs the address.
+
+    os.startfile also runs programs and files, so the address is checked here as well as by the caller.
+    """
+    if not IS_WINDOWS:
+        return False
+    if not url.isprintable() or any(c in ' \\"' for c in url):   # urlsplit silently drops tabs and newlines
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc:
+        return False
+    try:
+        os.startfile(url)
+    except OSError as err:
+        log.warning("Could not open the website (%s).", type(err).__name__)   # str(err) holds the address
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------

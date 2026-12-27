@@ -36,6 +36,7 @@ except Exception:
 import os_interop
 from pink.ai import protocol
 from pink.takeover.settle import STABLE_FOR_S, STABLE_FOR_SLOW_S, wait_for_settle
+from pink.takeover.sites import site_name
 from pink.takeover.timing import StageTimer
 
 log = logging.getLogger("yellows_pixel_buddies.action_planner")
@@ -56,6 +57,8 @@ GEMINI_CONNECT_TIMEOUT_S = 5
 GEMINI_READ_TIMEOUT_S = 20
 DEFAULT_MAX_OUTPUT_TOKENS = 1200
 MAX_VISION_STEPS = 10
+BROWSER_POLL_S = 0.1
+BROWSER_POLLS = 30       # up to 3 s for a browser to come to the front after opening a website directly
 MAX_SKIPPED_TURNS = 5   # turns where nothing was attempted, per plan; they don't use up max_steps
 CONFIRM_TIMEOUT_S = 45.0        # how long a takeover confirmation waits for the user before denying
 # A decision older than this is never acted on: the screen it was made from is too stale (REVIEW H6).
@@ -148,6 +151,8 @@ class DesktopPlan:
     # The explicit text the user wants typed/sent ("" for read-only or navigation goals). Decides whether a
     # premature "done" is rejected, instead of guessing from verbs like "reply" (REVIEW M4).
     message_text: str = ""
+    # Website to open without the vision loop. Only from the user's own words (pink.takeover.sites), never the model.
+    direct_url: str = ""
     current_step_index: int = 0
     is_finished: bool = False
     success: bool = False
@@ -1186,6 +1191,7 @@ def create_desktop_plan(
     target_app: str = "",
     user_request: str = "",
     context_notes: str = "",
+    direct_url: str = "",
 ) -> DesktopPlan:
     """Create a DesktopPlan container for the Closed-Loop Vision Cursor Agent."""
     clean_intent = intent.strip()
@@ -1206,6 +1212,7 @@ def create_desktop_plan(
         steps=[],
         max_steps=MAX_VISION_STEPS,
         message_text=extract_message_payload(user_request) or extract_message_payload(clean_intent),
+        direct_url=direct_url,
     )
 
 
@@ -1624,10 +1631,13 @@ class DesktopActionExecutor:
             needs_text_submission=bool(plan.message_text) or self._requires_text_submission(plan.user_request, plan.intent),
             is_close_goal=self._is_close_or_save_goal(plan.user_request, plan.intent),
         )
-        log.info(
-            "Starting Closed-Loop Vision Cursor Agent: goal='%s', intent='%s', app_hint='%s'",
-            goal_text, plan.intent, plan.target_app,
-        )
+        if plan.direct_url:
+            log.info("Starting takeover with a direct website request.")   # the goal may contain the address
+        else:
+            log.info(
+                "Starting Closed-Loop Vision Cursor Agent: goal='%s', intent='%s', app_hint='%s'",
+                goal_text, plan.intent, plan.target_app,
+            )
 
         def _finish(success: bool, state: str, summary: str) -> bool:
             plan.is_finished = True
@@ -1639,6 +1649,13 @@ class DesktopActionExecutor:
         self.timer = StageTimer()
         turns = 0
         try:
+            if plan.direct_url:
+                with self.timer.stage("open"):
+                    opened = self._open_directly(plan.direct_url)
+                if opened:
+                    return _finish(True, "success", f"Opened {site_name(plan.direct_url)}.")
+                log.info("Direct open did not bring up a browser; continuing with the vision loop.")
+
             # Pre-Step: If a specific target_app was requested and is open in the background, bring it forward first
             focused_existing_app = False
             if plan.target_app and plan.target_app.lower() not in ("desktop", "screen", "active window", "window"):
@@ -1865,6 +1882,24 @@ class DesktopActionExecutor:
             # Stage names, counts and milliseconds only: never the goal, targets, typed text or window titles.
             log.info("Takeover timing: %s turns=%d outcome=%s", self.timer.summary(), turns, plan.outcome_state)
 
+    def _check_abort(self) -> None:
+        os_interop.check_emergency_abort()
+        if self._is_aborted:
+            raise os_interop.EmergencyAbortError("Plan aborted by user.")
+
+    def _open_directly(self, url: str) -> bool:
+        """Open ``url`` and wait for a browser to be in front. False: the vision loop has to do it."""
+        self._check_abort()
+        if not os_interop.open_url(url):
+            return False
+        for _ in range(BROWSER_POLLS):
+            time.sleep(BROWSER_POLL_S)
+            self._check_abort()
+            fg = self.input.foreground_window()
+            if fg is not None and fg.process_name.lower() in os_interop.BROWSER_PROCESSES:
+                return True
+        return False
+
     @staticmethod
     def _grab_monitor(offset: Tuple[int, int], size: Tuple[int, int]) -> Optional[Image.Image]:
         """A fresh raw frame of the observed monitor."""
@@ -1873,18 +1908,13 @@ class DesktopActionExecutor:
 
     def _settle(self, step: ActionStep, obs: Observation, baseline: Optional[Image.Image]) -> None:
         """Wait after ``step`` until the screen has changed and stopped moving, at most step.wait_s (0.35..3 s)."""
-        def check_abort() -> None:
-            os_interop.check_emergency_abort()
-            if self._is_aborted:
-                raise os_interop.EmergencyAbortError("Plan aborted by user.")
-
         wait_for_settle(
             grab=lambda: self._grab_monitor(obs.offset, obs.size),
             baseline=baseline,
             max_wait_s=max(0.35, min(3.0, step.wait_s)),
             stable_for_s=STABLE_FOR_SLOW_S if step.wait_s >= 1.0 else STABLE_FOR_S,
             changed=lambda a, b: compute_visual_diff(a, b)[0] >= 0.15,
-            check_abort=check_abort,
+            check_abort=self._check_abort,
             sleep=time.sleep,
             clock=time.monotonic,
         )

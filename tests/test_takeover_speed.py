@@ -1,4 +1,4 @@
-"""Takeover speed work: stage timing, connection reuse, settle wait. Every executor test uses fake_os_interop: no real input or screen reads."""
+"""Takeover speed work: stage timing, connection reuse, settle wait, direct websites. Every executor test uses fake_os_interop: no real input or screen reads."""
 from __future__ import annotations
 
 import logging
@@ -11,7 +11,10 @@ from PIL import Image
 
 import action_planner
 import os_interop
+import takeover_controller
+import takeover_gate
 from pink.takeover import settle
+from pink.takeover.sites import simple_site_url
 from pink.takeover.timing import StageTimer
 
 ActionStep = action_planner.ActionStep
@@ -19,7 +22,7 @@ ActionStep = action_planner.ActionStep
 
 def _run_plan(monkeypatch, steps, on_confirm=None, request="reply to Mom saying on my way", img=None,
               decide_hook=None, target_app="Desktop", ground=lambda *a, **k: None, max_steps=None, on_step_start=None,
-              on_step_complete=None):
+              on_step_complete=None, direct_url=""):
     image = img or Image.new("RGB", (64, 64), "white")
 
     def fake_capture(*_a, **_k):
@@ -37,7 +40,8 @@ def _run_plan(monkeypatch, steps, on_confirm=None, request="reply to Mom saying 
     monkeypatch.setattr(action_planner, "capture_screen_region", fake_capture)
     monkeypatch.setattr(action_planner, "ground_ui_element", ground)
     monkeypatch.setattr(action_planner.DesktopActionExecutor, "_decide_next_step", fake_decide)
-    plan = action_planner.create_desktop_plan(intent=request, target_app=target_app, user_request=request)
+    plan = action_planner.create_desktop_plan(intent=request, target_app=target_app, user_request=request,
+                                              direct_url=direct_url)
     if max_steps:
         plan.max_steps = max_steps
     executor = action_planner.DesktopActionExecutor(api_key="test")
@@ -644,3 +648,220 @@ def test_abort_before_a_new_step_leaves_the_finished_one_alone(monkeypatch, fake
                         decide_hook=lambda s: when == "next_decide" and s.target == "two" and panic())
     assert plan.outcome_state == "aborted"
     assert [s.status for s in plan.steps] == ["completed"]
+
+
+# ---------------------------------------------------------------------------
+# Task 5: plain website requests open directly
+# ---------------------------------------------------------------------------
+YOUTUBE = "https://www.youtube.com"
+SECRET_URL = "https://secret.example.com/token"
+BAD_ADDRESSES = [
+    "http://example.com", "javascript:alert(1)", "file:///C:/Windows", "https://", "https:///a", "https://localhost",
+    "https://user@evil.com", "https://user:pw@evil.com", "https://@evil.com", "https://example.com:8443/a",
+    "https://example.com:", "https://127.0.0.1/a", "https://127.1", "https://0x7f.0x1", "https://[::1]/",
+    "https://[::1", "https://good.com\\@evil.com", "https://example.com/\n/a", "https://exam\tple.com",
+    "https://example.com/\x00", "https://example.com/a b", 'https://example.com/" --flag', 'https://example.com/"x',
+    "https://ex\u00e4mple.com", "https://\u212aexample.com", "https://example\uff0ecom", "",
+]
+
+
+@pytest.mark.parametrize("request_text,url", [
+    ("open youtube", YOUTUBE),
+    ("/takeover open YouTube", YOUTUBE),
+    ("Pink, please OPEN YouTube!", YOUTUBE),
+    ("  visit youtube please.  ", YOUTUBE),
+    ("open youtube music.", "https://music.youtube.com"),
+    ("please go to github", "https://github.com"),
+    ("open gmail", "https://mail.google.com"),
+    ("open claude", "https://claude.ai"),
+    ("open chatgpt", "https://chatgpt.com"),
+    ("open whatsapp web", "https://web.whatsapp.com"),
+    ("open reddit", "https://www.reddit.com"),
+    ("open https://example.com/a", "https://example.com/a"),
+    ("open HTTPS://Example.com/A?q=1&r=%20#Top!", "HTTPS://Example.com/A?q=1&r=%20#Top!"),   # unchanged
+    ("open https://example.com/@user please", "https://example.com/@user"),
+])
+def test_simple_site_url(request_text, url):
+    assert simple_site_url(request_text) == url
+
+
+@pytest.mark.parametrize("request_text", [
+    "open youtube and play lofi", "open youtube in chrome", "open notepad", "", "open", "youtube", YOUTUBE,
+    "open whatsapp",   # the desktop app, not WhatsApp Web
+    "reopen youtube", "don't open youtube", "open youtube\nopen github", "open youtube!!",
+    "open https://example.com and log in", "open https://example.com https://evil.com",
+])
+def test_other_requests_have_no_direct_url(request_text):
+    assert simple_site_url(request_text) == ""
+
+
+@pytest.mark.parametrize("address", BAD_ADDRESSES)
+def test_bad_addresses_have_no_direct_url(address):
+    assert simple_site_url(f"open {address}") == ""
+
+
+@pytest.fixture
+def startfile(monkeypatch):
+    """Records os.startfile calls: no browser may open during tests."""
+    opened = []
+    monkeypatch.setattr(os_interop.os, "startfile", opened.append, raising=False)
+    monkeypatch.setattr(os_interop, "IS_WINDOWS", True)
+    return opened
+
+
+@pytest.mark.parametrize("url", [
+    "http://example.com", "javascript:alert(1)", "file:///C:/Windows", "notepad.exe", "https://", "https:///a", "",
+    "https://user@evil.com", "https://user:pw@evil.com", "https://@evil.com", "https://[::1",
+    "https://good.com\\@evil.com", "https://example.com/\n", " https://example.com", 'https://example.com/"x',
+])
+def test_open_url_refuses_non_https(startfile, url):
+    assert os_interop.open_url(url) is False
+    assert startfile == []
+
+
+def test_open_url_opens_https_only_on_windows(startfile, monkeypatch):
+    assert os_interop.open_url(YOUTUBE) is True
+    monkeypatch.setattr(os_interop, "IS_WINDOWS", False)
+    assert os_interop.open_url(YOUTUBE) is False
+    assert startfile == [YOUTUBE]
+
+
+def test_open_url_failure_is_false_and_never_logs_the_address(monkeypatch, startfile, caplog):
+    def fail(url):
+        raise OSError(1155, "No application is associated", url)
+
+    monkeypatch.setattr(os_interop.os, "startfile", fail, raising=False)
+    caplog.set_level(logging.DEBUG)
+    assert os_interop.open_url(SECRET_URL) is False
+    assert "secret" not in caplog.text
+
+
+def _browser(process_name="chrome.exe"):
+    return os_interop.WindowInfo(hwnd=9, title="New Tab", process_id=5009, process_name=process_name,
+                                 bounds=(0, 0, 800, 600), is_minimized=False, is_cloaked=False)
+
+
+def _opened(fake):
+    return [args for name, args, _ in fake.calls if name == "open_url"]
+
+
+def _run_direct(monkeypatch, url=YOUTUBE, request="open youtube", steps=()):
+    decided = []
+    plan, executor = _run_plan(monkeypatch, steps, request=request, direct_url=url, decide_hook=decided.append)
+    return plan, executor, decided
+
+
+@pytest.mark.parametrize("url,request_text,summary", [
+    (YOUTUBE, "open youtube", "Opened YouTube."),
+    (SECRET_URL, f"open {SECRET_URL}", "Opened the website."),
+])
+def test_direct_url_finishes_without_gemini(monkeypatch, fake_os_interop, no_sleep, caplog, url, request_text, summary):
+    caplog.set_level(logging.DEBUG)
+    fake_os_interop.foreground = _browser("Chrome.exe")
+    plan, _, decided = _run_direct(monkeypatch, url, request_text)
+    assert _opened(fake_os_interop) == [(url,)] and decided == []
+    assert plan.success and plan.is_finished and plan.outcome_state == "success"
+    assert plan.summary_message == summary
+    assert url not in caplog.text and "secret" not in caplog.text
+    lines = _timing_lines(caplog)
+    assert len(lines) == 1 and " open=" in lines[0] and lines[0].endswith("turns=0 outcome=success")
+
+
+def test_direct_url_waits_for_the_browser_to_appear(monkeypatch, fake_os_interop):
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == 5:
+            fake_os_interop.foreground = _browser()
+
+    monkeypatch.setattr(action_planner.time, "sleep", sleep)
+    plan, _, decided = _run_direct(monkeypatch)
+    assert plan.success and decided == [] and slept == [0.1] * 5
+
+
+def test_direct_url_falls_back_to_the_loop(monkeypatch, fake_os_interop):
+    slept = []
+    monkeypatch.setattr(action_planner.time, "sleep", slept.append)
+    plan, _, decided = _run_direct(monkeypatch, steps=[ActionStep(action_type="done", target="ok")])
+    assert len(decided) == 1 and plan.outcome_state == "success"
+    assert _opened(fake_os_interop) == [(YOUTUBE,)]
+    assert sum(slept) == pytest.approx(3.0)
+
+
+def test_failed_open_falls_back_without_waiting(monkeypatch, fake_os_interop, no_sleep):
+    opened = []
+    fake_os_interop.open_url = lambda url: opened.append(url) or False
+    fake_os_interop.foreground = _browser()   # already in front, which proves nothing when the open failed
+    _, _, decided = _run_direct(monkeypatch)
+    assert opened == [YOUTUBE] and len(decided) == 1
+
+
+@pytest.mark.parametrize("how", ["esc", "abort_flag"])
+def test_abort_during_the_browser_check(monkeypatch, fake_os_interop, how):
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == 3:
+            if how == "esc":
+                fake_os_interop.panic = True
+            else:
+                executor_box[0]._is_aborted = True
+
+    executor_box = []
+    real_init = action_planner.DesktopActionExecutor.__init__
+
+    def init(self, *a, **k):
+        real_init(self, *a, **k)
+        executor_box.append(self)
+
+    monkeypatch.setattr(action_planner.DesktopActionExecutor, "__init__", init)
+    monkeypatch.setattr(action_planner.time, "sleep", sleep)
+    plan, _, decided = _run_direct(monkeypatch)
+    assert plan.outcome_state == "aborted" and not plan.success
+    assert decided == [] and len(slept) == 3
+
+
+def test_abort_before_the_start_opens_nothing(monkeypatch, fake_os_interop, no_sleep):
+    monkeypatch.setattr(fake_os_interop, "reset_panic_abort", lambda: None)   # an Esc pressed just before the run
+    fake_os_interop.panic = True
+    plan, _, decided = _run_direct(monkeypatch)
+    assert plan.outcome_state == "aborted" and decided == [] and _opened(fake_os_interop) == []
+
+
+class _IdleWorker:
+    """Takes the plan and never runs it."""
+
+    def __init__(self, plan, **_kwargs):
+        self.plan = plan
+
+    def start(self):
+        pass
+
+    def isRunning(self):  # noqa: N802 - Qt name
+        return False
+
+
+def _start_controller(monkeypatch, action, user_request):
+    monkeypatch.setattr(os_interop, "set_window_exclude_from_capture", lambda *a, **k: True)
+    host = types.SimpleNamespace(_takeover_mode=takeover_gate.TAKEOVER_MODE_SLASH_ONLY, _question_token=0,
+                                 _phase=types.SimpleNamespace(name="PAUSE"), _memory=None)
+    controller = takeover_controller.TakeoverController(host, worker_factory=_IdleWorker, abort_reaction="laughing")
+    assert controller.start(action, user_request)
+    return controller.worker.plan
+
+
+@pytest.mark.parametrize("user_request", ["", "open notepad"])
+def test_model_intent_never_becomes_a_direct_url(qapp, monkeypatch, user_request):
+    action = {"app": "Desktop", "intent": "open https://evil.com", "target": "open youtube", "text": "open youtube"}
+    assert _start_controller(monkeypatch, action, user_request).direct_url == ""
+
+
+def test_user_words_reach_the_direct_url(qapp, monkeypatch):
+    action = {"app": "Desktop", "intent": "open https://evil.com"}
+    assert _start_controller(monkeypatch, action, "open youtube").direct_url == YOUTUBE
+
+
+def test_create_desktop_plan_never_works_out_the_url_itself():
+    assert action_planner.create_desktop_plan(intent="open youtube", user_request="open youtube").direct_url == ""
