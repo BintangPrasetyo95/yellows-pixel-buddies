@@ -59,6 +59,8 @@ DEFAULT_MAX_OUTPUT_TOKENS = 1200
 MAX_VISION_STEPS = 10
 BROWSER_POLL_S = 0.1
 BROWSER_POLLS = 30       # up to 3 s for a browser to come to the front after opening a website directly
+ALREADY_OPENED_NOTE = ("The requested website was already opened in the default browser. Look for it, or wait for it to "
+                       "load, before opening it again.")   # no address or site name
 MAX_SKIPPED_TURNS = 5   # turns where nothing was attempted, per plan; they don't use up max_steps
 CONFIRM_TIMEOUT_S = 45.0        # how long a takeover confirmation waits for the user before denying
 # A decision older than this is never acted on: the screen it was made from is too stale (REVIEW H6).
@@ -1648,12 +1650,15 @@ class DesktopActionExecutor:
 
         self.timer = StageTimer()
         turns = 0
+        history_lines: List[str] = []
         try:
             if plan.direct_url:
                 with self.timer.stage("open"):
-                    opened = self._open_directly(plan.direct_url)
-                if opened:
+                    opened, browser_in_front = self._open_directly(plan.direct_url)
+                if browser_in_front:
                     return _finish(True, "success", f"Opened {site_name(plan.direct_url)}.")
+                if opened:
+                    history_lines.append(ALREADY_OPENED_NOTE)   # or the model may open it a second time
                 log.info("Direct open did not bring up a browser; continuing with the vision loop.")
 
             # Pre-Step: If a specific target_app was requested and is open in the background, bring it forward first
@@ -1689,7 +1694,6 @@ class DesktopActionExecutor:
                     plan.summary_message = f"Opened and focused {plan.target_app}."
                     return True
 
-            history_lines: List[str] = []
             max_steps = max(2, min(12, plan.max_steps or MAX_VISION_STEPS))
             prev_obs: Optional[Observation] = None
             prev_turn = 0   # the turn prev_obs was taken on, as numbered in history_lines
@@ -1887,18 +1891,18 @@ class DesktopActionExecutor:
         if self._is_aborted:
             raise os_interop.EmergencyAbortError("Plan aborted by user.")
 
-    def _open_directly(self, url: str) -> bool:
-        """Open ``url`` and wait for a browser to be in front. False: the vision loop has to do it."""
+    def _open_directly(self, url: str) -> Tuple[bool, bool]:
+        """Open ``url`` and wait for a browser to be in front. Returns (opened, browser in front)."""
         self._check_abort()
         if not os_interop.open_url(url):
-            return False
+            return False, False
         for _ in range(BROWSER_POLLS):
             time.sleep(BROWSER_POLL_S)
             self._check_abort()
             fg = self.input.foreground_window()
             if fg is not None and fg.process_name.lower() in os_interop.BROWSER_PROCESSES:
-                return True
-        return False
+                return True, True
+        return True, False
 
     @staticmethod
     def _grab_monitor(offset: Tuple[int, int], size: Tuple[int, int]) -> Optional[Image.Image]:

@@ -22,7 +22,7 @@ ActionStep = action_planner.ActionStep
 
 def _run_plan(monkeypatch, steps, on_confirm=None, request="reply to Mom saying on my way", img=None,
               decide_hook=None, target_app="Desktop", ground=lambda *a, **k: None, max_steps=None, on_step_start=None,
-              on_step_complete=None, direct_url=""):
+              on_step_complete=None, direct_url="", histories=None):
     image = img or Image.new("RGB", (64, 64), "white")
 
     def fake_capture(*_a, **_k):
@@ -31,7 +31,9 @@ def _run_plan(monkeypatch, steps, on_confirm=None, request="reply to Mom saying 
 
     scripted = iter(steps)
 
-    def fake_decide(*_a, **_k):
+    def fake_decide(*_a, **k):
+        if histories is not None:
+            histories.append(list(k["history_lines"]))
         step = next(scripted, ActionStep(action_type="fail", target="script exhausted"))
         if decide_hook:
             decide_hook(step)
@@ -745,9 +747,10 @@ def _opened(fake):
     return [args for name, args, _ in fake.calls if name == "open_url"]
 
 
-def _run_direct(monkeypatch, url=YOUTUBE, request="open youtube", steps=()):
+def _run_direct(monkeypatch, url=YOUTUBE, request="open youtube", steps=(), histories=None):
     decided = []
-    plan, executor = _run_plan(monkeypatch, steps, request=request, direct_url=url, decide_hook=decided.append)
+    plan, executor = _run_plan(monkeypatch, steps, request=request, direct_url=url, decide_hook=decided.append,
+                               histories=histories)
     return plan, executor, decided
 
 
@@ -795,6 +798,20 @@ def test_failed_open_falls_back_without_waiting(monkeypatch, fake_os_interop, no
     fake_os_interop.foreground = _browser()   # already in front, which proves nothing when the open failed
     _, _, decided = _run_direct(monkeypatch)
     assert opened == [YOUTUBE] and len(decided) == 1
+
+
+def test_loop_is_told_the_website_was_already_opened(monkeypatch, fake_os_interop, no_sleep):
+    histories = []
+    _run_direct(monkeypatch, histories=histories)   # the open works, but no known browser comes to the front
+    assert histories == [["The requested website was already opened in the default browser. Look for it, or wait for "
+                          "it to load, before opening it again."]]
+
+
+def test_loop_starts_with_no_history_when_the_open_failed(monkeypatch, fake_os_interop, no_sleep):
+    histories = []
+    fake_os_interop.open_url = lambda url: False
+    _run_direct(monkeypatch, histories=histories)
+    assert histories == [[]]
 
 
 @pytest.mark.parametrize("how", ["esc", "abort_flag"])
@@ -861,6 +878,41 @@ def test_model_intent_never_becomes_a_direct_url(qapp, monkeypatch, user_request
 def test_user_words_reach_the_direct_url(qapp, monkeypatch):
     action = {"app": "Desktop", "intent": "open https://evil.com"}
     assert _start_controller(monkeypatch, action, "open youtube").direct_url == YOUTUBE
+
+
+def test_direct_open_through_the_real_controller_and_worker(qapp, monkeypatch, fake_os_interop, no_sleep):
+    from PyQt5.QtCore import QObject
+
+    decided, said = [], []
+    monkeypatch.setattr(os_interop, "set_window_exclude_from_capture", lambda *a, **k: True)
+    monkeypatch.setattr(takeover_controller, "_play_sound", lambda name: None)
+    monkeypatch.setattr(action_planner.DesktopActionExecutor, "_decide_next_step",
+                        lambda self, **k: decided.append(k) or ActionStep(action_type="fail", target="not expected"))
+    monkeypatch.setattr(action_planner, "capture_screen_region", lambda *a, **k: ("ZmFrZQ==", 64, 64, (0, 0)))
+    fake_os_interop.foreground = _browser()
+
+    host = QObject()   # the worker thread needs a real Qt parent
+    host._takeover_mode, host._question_token = takeover_gate.TAKEOVER_MODE_SLASH_ONLY, 0
+    host._phase, host._memory = types.SimpleNamespace(name="PAUSE"), None
+    host._say = lambda text, **k: said.append(text)
+    controller = takeover_controller.TakeoverController(host)
+    finished = []
+    controller.finished.connect(lambda ok, msg: finished.append((ok, msg)))
+
+    assert controller.start({"app": "Desktop", "intent": "open youtube"}, "open youtube")
+    worker = controller.worker
+    try:
+        assert type(worker) is action_planner.DesktopActionWorkerThread
+        assert worker.wait(5000)
+        qapp.processEvents()   # delivers the finish signal queued by the worker thread
+    finally:
+        if worker.isRunning():
+            worker.abort()
+            worker.wait(5000)
+    assert not worker.isRunning()
+    assert controller.state is takeover_controller.TakeoverState.IDLE and controller.teardown_count == 1
+    assert _opened(fake_os_interop) == [(YOUTUBE,)] and decided == []
+    assert finished == [(True, "Opened YouTube.")] and len(said) == 1
 
 
 def test_create_desktop_plan_never_works_out_the_url_itself():
