@@ -18,7 +18,7 @@ ActionStep = action_planner.ActionStep
 
 
 def _run_plan(monkeypatch, steps, on_confirm=None, request="reply to Mom saying on my way", img=None,
-              decide_hook=None, target_app="Desktop"):
+              decide_hook=None, target_app="Desktop", ground=lambda *a, **k: None):
     image = img or Image.new("RGB", (64, 64), "white")
 
     def fake_capture(*_a, **_k):
@@ -34,7 +34,7 @@ def _run_plan(monkeypatch, steps, on_confirm=None, request="reply to Mom saying 
         return step
 
     monkeypatch.setattr(action_planner, "capture_screen_region", fake_capture)
-    monkeypatch.setattr(action_planner, "ground_ui_element", lambda *a, **k: None)
+    monkeypatch.setattr(action_planner, "ground_ui_element", ground)
     monkeypatch.setattr(action_planner.DesktopActionExecutor, "_decide_next_step", fake_decide)
     plan = action_planner.create_desktop_plan(intent=request, target_app=target_app, user_request=request)
     executor = action_planner.DesktopActionExecutor(api_key="test")
@@ -358,6 +358,7 @@ def test_abort_during_settle_stops_the_plan(monkeypatch, fake_os_interop, no_sle
         grabs.append(len(fake_os_interop.calls))
         if len(grabs) > 1:   # the first grab is the baseline; panic once the wait is running
             fake_os_interop.panic = True
+        return A
 
     monkeypatch.setattr(action_planner, "_grab_settle_frame", grab)
     steps = [ActionStep(action_type="press_key", key="tab"), ActionStep(action_type="press_key", key="tab")]
@@ -383,25 +384,41 @@ def test_settle_grab_failure_returns_none(monkeypatch):
     assert action_planner._grab_settle_frame((0, 0, 64, 64)) is None
 
 
-def _run_settle_plan(monkeypatch, fake, step, after_thinking=A, after_input=None, later=None):
+def _run_settle_plan(monkeypatch, fake, step, after_thinking=A, after_input=None, later=None,
+                     during_confirm=None, during_ground=None):
     """One step then "done" against a fake screen that shows A when observed.
 
-    The screen becomes `after_thinking` while Gemini decides, `after_input` when the key is pressed, and `later`
-    right after the first grab that follows the input. Returns (events, [(settled early, seconds waited)]).
+    The screen becomes `after_thinking` while Gemini decides, `during_confirm` / `during_ground` while the user is asked
+    or the target is looked up, `after_input` on the click or key press, and `later` right after the first grab that
+    follows that input. Returns (events, [(settled early, seconds waited)], executor).
     """
     clock, screen, events, waits = FakeClock(), {"now": A, "pressed": False}, [], []
+
+    def show(frame):
+        screen["now"] = frame or screen["now"]
 
     def grab(_bbox):
         events.append("grab")
         frame = screen["now"]
-        if screen["pressed"] and later is not None:
-            screen["now"] = later
+        if screen["pressed"]:
+            show(later)
         return frame
 
-    def press(*_a, **_k):
-        events.append("input")
-        screen["pressed"] = True
-        screen["now"] = after_input or screen["now"]
+    def send(name):
+        def _input(*_a, **_k):
+            events.append(name)
+            screen["pressed"] = True
+            show(after_input)
+        return _input
+
+    def confirm(*_a):
+        show(during_confirm)
+        return True
+
+    def ground(**_k):
+        show(during_ground)
+        return action_planner.GroundedBox(0, 0, 10, 10, "OK", 1.0, pixel_x=10, pixel_y=10, pixel_width=4,
+                                          pixel_height=4)
 
     def timed_wait(*args, **kwargs):
         start = clock.now
@@ -409,48 +426,95 @@ def _run_settle_plan(monkeypatch, fake, step, after_thinking=A, after_input=None
         waits.append((result, clock.now - start))
         return result
 
-    fake.press_key = press
+    fake.smooth_move_mouse = lambda *a, **k: events.append("move")
+    fake.click_mouse, fake.press_key, fake.type_text = send("click"), send("key"), send("type")
     monkeypatch.setattr(action_planner, "_grab_settle_frame", grab)
     monkeypatch.setattr(action_planner, "wait_for_settle", timed_wait)
     monkeypatch.setattr(action_planner, "time", types.SimpleNamespace(sleep=clock.sleep, monotonic=clock))
-    _run_plan(monkeypatch, [step, ActionStep(action_type="done")], img=A, request="look around",
-              decide_hook=lambda s: screen.update(now=after_thinking) if s is step else None)
-    return events, waits
+    _, executor = _run_plan(monkeypatch, [step, ActionStep(action_type="done")], img=A, request="look around",
+                            on_confirm=confirm, ground=ground,
+                            decide_hook=lambda s: show(after_thinking) if s is step else None)
+    return events, waits, executor
+
+
+def _click(target="OK button", action="click", coords=(10, 10), **kwargs):
+    return ActionStep(action_type=action, target=target, coordinates=coords, wait_s=0.65, **kwargs)
 
 
 def _tab(wait_s, action="press_key"):
     return ActionStep(action_type=action, key="tab", wait_s=wait_s)
 
 
-def test_change_while_thinking_does_not_end_the_wait(monkeypatch, fake_os_interop):
-    _, waits = _run_settle_plan(monkeypatch, fake_os_interop, _tab(0.65), after_thinking=B)
-    assert waits == [(False, pytest.approx(0.65))]
+_FULL = [(False, pytest.approx(0.65))]
 
 
-def test_change_after_a_normal_step_ends_the_wait_early(monkeypatch, fake_os_interop):
-    _, waits = _run_settle_plan(monkeypatch, fake_os_interop, _tab(0.65), after_input=B)
+def test_change_during_confirmation_does_not_count(monkeypatch, fake_os_interop):
+    events, waits, executor = _run_settle_plan(monkeypatch, fake_os_interop, _click("Send button"), during_confirm=B)
+    assert executor.timer.counts["confirm"] == 1
+    assert waits == _FULL
+
+
+def test_change_during_target_lookup_does_not_count(monkeypatch, fake_os_interop):
+    _, waits, executor = _run_settle_plan(monkeypatch, fake_os_interop, _click(coords=None), during_ground=B)
+    assert executor.timer.counts["ground"] == 1
+    assert waits == _FULL
+
+
+@pytest.mark.parametrize("action", ["click", "double_click", "right_click"])
+def test_click_takes_its_baseline_between_move_and_click(monkeypatch, fake_os_interop, action):
+    events, _, _ = _run_settle_plan(monkeypatch, fake_os_interop, _click(action=action))
+    assert events[:3] == ["move", "grab", "click"]
+    assert len(events) == 3 + 7   # no second baseline, one grab per poll
+
+
+@pytest.mark.parametrize("step,inputs", [
+    (_click("notes", action="click_and_type", text="hi"), ["move", "click", "type"]),
+    (_tab(0.65), ["key"]),
+    (_tab(1.0), ["key"]),
+], ids=["click_and_type", "key", "slow_key"])
+def test_other_steps_take_their_baseline_after_the_input(monkeypatch, fake_os_interop, step, inputs):
+    events, _, _ = _run_settle_plan(monkeypatch, fake_os_interop, step)
+    assert events[:len(inputs) + 1] == inputs + ["grab"]
+
+
+def test_click_ends_early_once_the_app_reacts(monkeypatch, fake_os_interop):
+    _, waits, executor = _run_settle_plan(monkeypatch, fake_os_interop, _click(), after_input=B)
     assert waits == [(True, pytest.approx(0.3))]
+    assert executor.timer.counts["baseline"] == 1 and executor.timer.counts["settle"] == 1
 
 
-def test_slow_step_ignores_what_its_own_input_drew(monkeypatch, fake_os_interop):
-    _, waits = _run_settle_plan(monkeypatch, fake_os_interop, _tab(1.0), after_input=B)
-    assert waits == [(False, pytest.approx(1.0))]
+@pytest.mark.parametrize("wait_s,full", [(0.65, 0.65), (1.0, 1.0)])
+def test_what_a_key_step_drew_itself_does_not_count(monkeypatch, fake_os_interop, wait_s, full):
+    _, waits, _ = _run_settle_plan(monkeypatch, fake_os_interop, _tab(wait_s), after_thinking=B, after_input=C)
+    assert waits == [(False, pytest.approx(full))]
 
 
-def test_slow_step_ends_early_once_the_app_reacts(monkeypatch, fake_os_interop):
-    _, waits = _run_settle_plan(monkeypatch, fake_os_interop, _tab(1.0), after_input=B, later=C)
+def test_key_step_ends_early_once_the_app_reacts(monkeypatch, fake_os_interop):
+    _, waits, executor = _run_settle_plan(monkeypatch, fake_os_interop, _tab(1.0), after_input=B, later=C)
     assert waits == [(True, pytest.approx(0.5))]
+    assert executor.timer.counts["baseline"] == 1 and executor.timer.counts["settle"] == 1
 
 
-@pytest.mark.parametrize("wait_s,order,polls", [(0.65, ["grab", "input"], 7), (1.0, ["input", "grab"], 10)],
-                         ids=["normal", "slow"])
-def test_baseline_is_grabbed_before_a_normal_step_and_after_a_slow_one(monkeypatch, fake_os_interop, wait_s, order,
-                                                                       polls):
-    events, _ = _run_settle_plan(monkeypatch, fake_os_interop, _tab(wait_s))
-    assert events[:2] == order
-    assert len(events) == 2 + polls   # the input, exactly one baseline, one grab per poll
+def test_failed_click_grab_is_not_retried(monkeypatch, fake_os_interop, no_sleep):
+    events = []
+    fake_os_interop.click_mouse = lambda *a, **k: events.append("click")
+    monkeypatch.setattr(action_planner, "_grab_settle_frame", lambda _bbox: events.append("grab"))
+    _run_plan(monkeypatch, [_click()], request="look around")
+    assert events == ["grab", "click"]
+
+
+@pytest.mark.parametrize("step,on_confirm", [
+    (_click(coords=None), None),                                       # target not found: failed
+    (_click("Send button"), lambda *a: False),                         # canceled
+    (ActionStep(action_type="hotkey", target="nothing"), lambda *a: True),   # no keys: skipped
+], ids=["failed", "canceled", "skipped"])
+def test_step_that_did_not_run_makes_no_grab(monkeypatch, fake_os_interop, no_sleep, step, on_confirm):
+    grabs = []
+    monkeypatch.setattr(action_planner, "_grab_settle_frame", grabs.append)
+    _run_plan(monkeypatch, [step], request="look around", on_confirm=on_confirm)
+    assert grabs == []
 
 
 def test_explicit_wait_is_never_cut_short_or_grabbed(monkeypatch, fake_os_interop):
-    events, waits = _run_settle_plan(monkeypatch, fake_os_interop, _tab(1.0, action="wait"), after_thinking=B)
+    events, waits, _ = _run_settle_plan(monkeypatch, fake_os_interop, _tab(1.0, action="wait"), after_thinking=B)
     assert events == [] and waits == [(False, pytest.approx(1.0))]

@@ -1440,6 +1440,10 @@ class StepPolicy:
         progress.prev_step_was_terminal_candidate = bool(step.done_after_this or is_terminal_text_submit or is_media_play_click)
 
 
+# Their settle baseline is taken between the cursor move and the click; other actions take it after the input.
+CLICK_ACTIONS = ("click", "double_click", "right_click")
+
+
 class DesktopActionExecutor:
     """Executes a DesktopPlan via a live Observe -> Think -> Act Vision Cursor loop.
 
@@ -1461,6 +1465,7 @@ class DesktopActionExecutor:
         self.observer = observer or Observer()
         self.policy = StepPolicy()
         self.timer = StageTimer()   # replaced for each execute_plan run
+        self._settle_baseline: Optional[Image.Image] = None   # what the settle wait compares with, per step
 
     def abort(self) -> None:
         """Signal executor to immediately stop."""
@@ -1763,15 +1768,12 @@ class DesktopActionExecutor:
                 step.status = "running"
                 if on_step_start:
                     on_step_start(step_idx, step)
-                # The settle wait compares with the screen at the moment of the action, not with obs.image: that one is
-                # as old as Gemini's reply. A slow step (focus, Enter, Win) takes it after the input, so what Pink
-                # typed isn't mistaken for the app reacting. An explicit wait gets none: it is never cut short.
-                needs_baseline = step.action_type != "wait"
-                slow = step.wait_s >= 1.0
-                baseline = None
-                if needs_baseline and not slow:
-                    with self.timer.stage("settle"):
-                        baseline = self._grab_monitor(obs)
+                self._settle_baseline = None   # a click sets it in _execute_step, just before the button goes down
+
+                def grab_click_baseline() -> None:
+                    with self.timer.stage("baseline"):
+                        self._settle_baseline = self._grab_monitor(obs.offset, obs.size)
+
                 with self.timer.stage("act"):
                     outcome_desc = self._execute_step(
                         step=step,
@@ -1780,12 +1782,15 @@ class DesktopActionExecutor:
                         region_offset=obs.offset,
                         on_pink_action=on_pink_action,
                         on_confirm_action=on_confirm_action,
+                        before_click=grab_click_baseline,
                     )
 
                 status = step_outcome_status(outcome_desc)
-                if needs_baseline and slow and status == "executed":
-                    with self.timer.stage("settle"):
-                        baseline = self._grab_monitor(obs)
+                # Every other action takes it now, so what Pink typed isn't mistaken for the app reacting. A click whose
+                # grab failed stays None (full wait), and an explicit wait is never cut short.
+                if status == "executed" and step.action_type not in CLICK_ACTIONS + ("wait",):
+                    with self.timer.stage("baseline"):
+                        self._settle_baseline = self._grab_monitor(obs.offset, obs.size)
                 if status == "canceled":
                     # The user said no: end the whole plan. Continuing would let the model route around the refusal
                     # (e.g. type without Enter, then press Enter) (REVIEW C3).
@@ -1824,7 +1829,7 @@ class DesktopActionExecutor:
 
                 # Let the UI react before the next confirmation screenshot
                 with self.timer.stage("settle"):
-                    self._settle(step, obs, baseline)
+                    self._settle(step, obs, self._settle_baseline)
 
             # Reached max_steps without explicit 'done'
             if plan.steps:
@@ -1850,9 +1855,9 @@ class DesktopActionExecutor:
             log.info("Takeover timing: %s turns=%d outcome=%s", self.timer.summary(), turns, plan.outcome_state)
 
     @staticmethod
-    def _grab_monitor(obs: Observation) -> Optional[Image.Image]:
-        """A fresh raw frame of the monitor ``obs`` was taken on."""
-        (left, top), (width, height) = obs.offset, obs.size   # the same rectangle every time, so sizes match
+    def _grab_monitor(offset: Tuple[int, int], size: Tuple[int, int]) -> Optional[Image.Image]:
+        """A fresh raw frame of the observed monitor."""
+        (left, top), (width, height) = offset, size   # the same rectangle every time, so sizes match
         return _grab_settle_frame((left, top, left + width, top + height))
 
     def _settle(self, step: ActionStep, obs: Observation, baseline: Optional[Image.Image]) -> None:
@@ -1863,7 +1868,7 @@ class DesktopActionExecutor:
                 raise os_interop.EmergencyAbortError("Plan aborted by user.")
 
         wait_for_settle(
-            grab=lambda: self._grab_monitor(obs),
+            grab=lambda: self._grab_monitor(obs.offset, obs.size),
             baseline=baseline,
             max_wait_s=max(0.35, min(3.0, step.wait_s)),
             stable_for_s=STABLE_FOR_SLOW_S if step.wait_s >= 1.0 else STABLE_FOR_S,
@@ -2027,6 +2032,7 @@ class DesktopActionExecutor:
         region_offset: Tuple[int, int],
         on_pink_action: Optional[Callable[[str, Optional[Tuple[int, int]]], None]] = None,
         on_confirm_action: Optional[Callable[[ActionStep, str, str], bool]] = None,
+        before_click: Optional[Callable[[], None]] = None,
     ) -> str:
         """Dispatch a single ActionStep. ALL mouse/keyboard input goes through ``self.input`` (plan 5.2)."""
         os_interop.check_emergency_abort()
@@ -2110,6 +2116,8 @@ class DesktopActionExecutor:
                     inp.move(cx, cy, duration_s=0.28)
                 else:
                     inp.move(cx, cy, duration_s=0.32, steps=26)
+                if before_click and a_type in CLICK_ACTIONS:
+                    before_click()   # after any confirmation, target lookup and hover: only the click's effect counts
                 if a_type == "double_click":
                     inp.click(cx, cy, button="left", clicks=2, interval_s=0.06)
                     return f"Double-clicked '{step.target}' at ({cx}, {cy})"
