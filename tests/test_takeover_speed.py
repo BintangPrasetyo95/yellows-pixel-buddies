@@ -261,16 +261,29 @@ def test_settles_early_after_change():
     assert result is True and elapsed <= 0.4
 
 
-@pytest.mark.parametrize("frames,baseline", [
-    ([A], A),               # unchanged screen
-    ([B, C] * 10, A),       # constant motion
-    ([B, A], A),            # went back to the baseline and stayed
-    ([None], A),            # failed grab
-    ([B], None),            # nothing to compare with
-], ids=["unchanged", "motion", "back_to_baseline", "failed_grab", "no_baseline"])
-def test_waits_full_time(frames, baseline):
+def _assert_full_wait(frames, baseline=A):
     result, elapsed = _settle_run(frames, 0.65, 0.2, baseline=baseline)
     assert result is False and elapsed == pytest.approx(0.65)
+
+
+def test_unchanged_screen_waits_full_time():
+    _assert_full_wait([A])
+
+
+def test_constant_motion_waits_full_time():
+    _assert_full_wait([B, C] * 10)
+
+
+def test_return_to_baseline_waits_full_time():
+    _assert_full_wait([B, A])
+
+
+def test_failed_grab_waits_full_time():
+    _assert_full_wait([None])
+
+
+def test_no_baseline_waits_full_time():
+    _assert_full_wait([B], baseline=None)
 
 
 def test_blank_frame_is_not_settled():
@@ -295,13 +308,13 @@ def test_noop_sleep_is_bounded_by_the_poll_limit():
     assert result is False and len(polls) == 7
 
 
-def _executor_settle(monkeypatch, fake, step, frames, offset=(0, 0), executor=None):
+def _executor_settle(monkeypatch, step, frame, offset=(0, 0), executor=None):
     """Run _settle on a fake clock; return (seconds waited, bboxes grabbed)."""
     clock, bboxes = FakeClock(), []
 
     def grab(bbox):
         bboxes.append(bbox)
-        return frames
+        return frame
 
     monkeypatch.setattr(action_planner, "_grab_settle_frame", grab)
     monkeypatch.setattr(action_planner, "time", types.SimpleNamespace(sleep=clock.sleep, monotonic=clock))
@@ -319,12 +332,12 @@ def _executor_settle(monkeypatch, fake, step, frames, offset=(0, 0), executor=No
     ("wait", 9.0, 3.0),        # today's upper clamp
 ])
 def test_executor_settle_wait_length(monkeypatch, fake_os_interop, action, wait_s, expected):
-    elapsed, _ = _executor_settle(monkeypatch, fake_os_interop, ActionStep(action_type=action, wait_s=wait_s), B)
+    elapsed, _ = _executor_settle(monkeypatch, ActionStep(action_type=action, wait_s=wait_s), B)
     assert elapsed == pytest.approx(expected)
 
 
 def test_executor_settle_grabs_the_observed_monitor(monkeypatch, fake_os_interop):
-    _, bboxes = _executor_settle(monkeypatch, fake_os_interop, ActionStep(action_type="click"), B, offset=(-1920, 40))
+    _, bboxes = _executor_settle(monkeypatch, ActionStep(action_type="click"), B, offset=(-1920, 40))
     assert set(bboxes) == {(-1920, 40, -1856, 104)}
 
 
@@ -332,7 +345,7 @@ def test_executor_settle_honors_abort_flag(monkeypatch, fake_os_interop):
     executor = action_planner.DesktopActionExecutor(api_key="test")
     executor._is_aborted = True
     with pytest.raises(os_interop.EmergencyAbortError):
-        _executor_settle(monkeypatch, fake_os_interop, ActionStep(action_type="click"), B, executor=executor)
+        _executor_settle(monkeypatch, ActionStep(action_type="click"), B, executor=executor)
 
 
 def test_abort_during_settle_stops_the_plan(monkeypatch, fake_os_interop, no_sleep):
