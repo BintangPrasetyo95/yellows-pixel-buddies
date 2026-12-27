@@ -18,7 +18,8 @@ ActionStep = action_planner.ActionStep
 
 
 def _run_plan(monkeypatch, steps, on_confirm=None, request="reply to Mom saying on my way", img=None,
-              decide_hook=None, target_app="Desktop", ground=lambda *a, **k: None):
+              decide_hook=None, target_app="Desktop", ground=lambda *a, **k: None, max_steps=None, on_step_start=None,
+              on_step_complete=None):
     image = img or Image.new("RGB", (64, 64), "white")
 
     def fake_capture(*_a, **_k):
@@ -37,8 +38,11 @@ def _run_plan(monkeypatch, steps, on_confirm=None, request="reply to Mom saying 
     monkeypatch.setattr(action_planner, "ground_ui_element", ground)
     monkeypatch.setattr(action_planner.DesktopActionExecutor, "_decide_next_step", fake_decide)
     plan = action_planner.create_desktop_plan(intent=request, target_app=target_app, user_request=request)
+    if max_steps:
+        plan.max_steps = max_steps
     executor = action_planner.DesktopActionExecutor(api_key="test")
-    executor.execute_plan(plan, on_confirm_action=on_confirm)
+    executor.execute_plan(plan, on_confirm_action=on_confirm, on_step_start=on_step_start,
+                          on_step_complete=on_step_complete)
     return plan, executor
 
 
@@ -518,3 +522,125 @@ def test_step_that_did_not_run_makes_no_grab(monkeypatch, fake_os_interop, no_sl
 def test_explicit_wait_is_never_cut_short_or_grabbed(monkeypatch, fake_os_interop):
     events, waits, _ = _run_settle_plan(monkeypatch, fake_os_interop, _tab(1.0, action="wait"), after_thinking=B)
     assert events == [] and waits == [(False, pytest.approx(1.0))]
+
+
+# ---------------------------------------------------------------------------
+# Step limit: skipped turns (nothing attempted) don't count
+# ---------------------------------------------------------------------------
+def _key(target="tab"):
+    return ActionStep(action_type="press_key", key="tab", target=target)
+
+
+def _early_done():
+    return ActionStep(action_type="done")   # rejected while the message in the default request isn't typed
+
+
+def _script_skips(monkeypatch):
+    """Steps targeted "stale" or "blocked" are skipped by the stale-step guard or the step policy."""
+    monkeypatch.setattr(action_planner.DesktopActionExecutor, "_stale_step_reason",
+                        staticmethod(lambda step, *a: "moved" if step.target == "stale" else ""))
+    monkeypatch.setattr(action_planner.StepPolicy, "before_run",
+                        lambda self, progress, step, *a, **k: action_planner.PolicyVerdict(
+                            "skip" if step.target == "blocked" else "run", note="blocked"))
+
+
+def test_skipped_turns_do_not_use_the_step_limit(monkeypatch, fake_os_interop, no_sleep):
+    plan, _ = _run_plan(monkeypatch, [_early_done(), _key("one"), _key("two")], max_steps=2)
+    assert fake_os_interop.names().count("press_key") == 2
+    assert [s.target for s in plan.steps] == ["one", "two"]
+    assert plan.outcome_state == "unverified" and "maximum steps (2)" in plan.summary_message
+
+
+def test_skipped_turns_are_capped(monkeypatch, fake_os_interop, no_sleep, timing_log):
+    decided = []
+    plan, _ = _run_plan(monkeypatch, [_early_done() for _ in range(20)], decide_hook=decided.append)
+    assert len(decided) == action_planner.MAX_SKIPPED_TURNS == 5
+    assert plan.success is False and plan.outcome_state == "failed"
+    assert "screen kept changing" in plan.summary_message
+    assert _timing_lines(timing_log)[0].endswith("turns=5 outcome=failed")
+
+
+def test_every_kind_of_skip_counts_toward_the_cap_even_between_actions(monkeypatch, fake_os_interop, no_sleep):
+    _script_skips(monkeypatch)
+    decided = []
+    steps = [_early_done(), _key("stale"), _key("one"), _key("blocked"), _early_done(), _key("stale"), _key("never")]
+    plan, _ = _run_plan(monkeypatch, steps, decide_hook=decided.append)
+    assert len(decided) == 6
+    assert fake_os_interop.names().count("press_key") == 1
+    assert plan.success is False and plan.outcome_state == "unverified"
+
+
+def test_failed_actions_still_count(monkeypatch, fake_os_interop, no_sleep):
+    decided = []
+    lost = [ActionStep(action_type="click", target="missing button") for _ in range(4)]   # never found: failed
+    plan, _ = _run_plan(monkeypatch, lost, max_steps=2, decide_hook=decided.append)
+    assert len(decided) == 2
+    assert [s.status for s in plan.steps] == ["failed", "failed"]
+
+
+def test_step_callbacks_count_attempted_actions(monkeypatch, fake_os_interop, no_sleep):
+    started, completed = [], []
+    plan, _ = _run_plan(monkeypatch, [_early_done(), _key(), _early_done(), _key()], max_steps=2,
+                        on_step_start=lambda i, _s: started.append(i),
+                        on_step_complete=lambda i, _s: completed.append(i))
+    assert started == completed == [0, 1]
+    assert plan.current_step_index == 1
+
+
+def test_model_and_recorder_get_the_right_numbers(monkeypatch, fake_os_interop, no_sleep):
+    replies = iter([{"action": "done"}, {"action": "press_key", "key": "tab"}, {"action": "press_key", "key": "tab"}])
+    prompts, recorded = [], []
+
+    def reply(**kwargs):
+        prompts.append(kwargs["user_prompt"])
+        return next(replies)
+
+    monkeypatch.setattr(action_planner, "capture_screen_region", lambda *a, **k: ("ZmFrZQ==", 64, 64, (0, 0)))
+    monkeypatch.setattr(action_planner, "_call_gemini_json", reply)
+    monkeypatch.setattr(action_planner, "_grab_settle_frame", lambda _bbox: None)
+    plan = action_planner.create_desktop_plan(intent="reply to Mom saying on my way", target_app="Desktop")
+    plan.max_steps = 2
+    action_planner.DesktopActionExecutor(
+        api_key="test", on_decision=lambda idx, *_a: recorded.append(idx)).execute_plan(plan)
+
+    # the prompt counts attempted actions, so it never goes past the maximum
+    assert [p.split("CURRENT STEP: ")[1].split("\n")[0] for p in prompts] == ["1 of 2", "1 of 2", "2 of 2"]
+    assert recorded == [0, 1, 2]   # one per turn: the replay recorder names screenshots after it
+    history = prompts[-1].split("STEPS TAKEN SO FAR:")[1]
+    assert "Step 1: [REJECTED PREMATURE DONE]" in history and "Step 2: action=press_key" in history
+
+
+@pytest.mark.parametrize("steps,checked", [
+    ([_early_done(), _key("one")], [2]),                                 # nothing to check before the first action
+    ([_key("one"), _early_done(), _key("two")], [1, 1, 3]),              # names the turn that action ran on
+    ([_early_done(), _key("one"), _early_done(), _key("two")], [2, 2, 4]),
+], ids=["skip_first", "skip_between", "skips_around"])
+def test_visual_check_names_the_turn_of_the_last_action(monkeypatch, fake_os_interop, no_sleep, steps, checked):
+    seen = []
+    monkeypatch.setattr(action_planner.DesktopActionExecutor, "_visual_check_report",
+                        staticmethod(lambda plan, number, *a: seen.append(number) or ""))
+    _run_plan(monkeypatch, steps, max_steps=3)   # the script then runs out: one more turn, which gives up
+    assert seen == checked
+
+
+def test_abort_after_a_skip_marks_the_running_step(monkeypatch, fake_os_interop, no_sleep):
+    def press(*_a, **_k):
+        raise os_interop.EmergencyAbortError("Esc")
+
+    fake_os_interop.press_key = press
+    plan, _ = _run_plan(monkeypatch, [_early_done(), _key()])
+    assert plan.outcome_state == "aborted"
+    assert [s.status for s in plan.steps] == ["aborted"]
+
+
+@pytest.mark.parametrize("when", ["next_turn_start", "next_decide"])
+def test_abort_before_a_new_step_leaves_the_finished_one_alone(monkeypatch, fake_os_interop, no_sleep, when):
+    def panic(*_a):
+        fake_os_interop.panic = True
+
+    if when == "next_turn_start":
+        monkeypatch.setattr(action_planner.DesktopActionExecutor, "_settle", panic)
+    plan, _ = _run_plan(monkeypatch, [_key("one"), _key("two")],
+                        decide_hook=lambda s: when == "next_decide" and s.target == "two" and panic())
+    assert plan.outcome_state == "aborted"
+    assert [s.status for s in plan.steps] == ["completed"]

@@ -56,6 +56,7 @@ GEMINI_CONNECT_TIMEOUT_S = 5
 GEMINI_READ_TIMEOUT_S = 20
 DEFAULT_MAX_OUTPUT_TOKENS = 1200
 MAX_VISION_STEPS = 10
+MAX_SKIPPED_TURNS = 5   # turns where nothing was attempted, per plan; they don't use up max_steps
 CONFIRM_TIMEOUT_S = 45.0        # how long a takeover confirmation waits for the user before denying
 # A decision older than this is never acted on: the screen it was made from is too stale (REVIEW H6).
 STEP_DECISION_BUDGET_S = 30.0
@@ -1449,7 +1450,7 @@ class DesktopActionExecutor:
 
     ``input_backend`` (os_interop.InputBackend) receives every mouse/keyboard action, so tests and replays can
     record instead of sending real input (plan 5.2). ``latch`` is the session's PanicLatch, owned by the
-    TakeoverController (plan 5.4). ``on_decision(step_idx, decision_json, screenshot_b64)`` sees each validated
+    TakeoverController (plan 5.4). ``on_decision(turn_idx, decision_json, screenshot_b64)`` sees each validated
     model decision (used by the replay recorder).
     """
 
@@ -1604,7 +1605,8 @@ class DesktopActionExecutor:
         """Run the closed-loop Vision Cursor Agent until task completion, max_steps, or abort.
 
         Each iteration: Observer.observe() -> _decide_next_step() -> StepPolicy guards -> stale-step check ->
-        _execute_step() -> StepPolicy bookkeeping (plan 5.3).
+        _execute_step() -> StepPolicy bookkeeping (plan 5.3). max_steps limits attempted actions; turns where nothing
+        was attempted are limited by MAX_SKIPPED_TURNS.
         """
         if self._is_aborted:
             plan.is_finished = True
@@ -1673,13 +1675,16 @@ class DesktopActionExecutor:
             history_lines: List[str] = []
             max_steps = max(2, min(12, plan.max_steps or MAX_VISION_STEPS))
             prev_obs: Optional[Observation] = None
+            prev_turn = 0   # the turn prev_obs was taken on, as numbered in history_lines
+            skipped = 0
 
-            for step_idx in range(max_steps):
+            while len(plan.steps) < max_steps and skipped < MAX_SKIPPED_TURNS:
+                # Set before the abort check: until a step is appended this points past the end, so nothing is marked.
+                step_idx = plan.current_step_index = len(plan.steps)   # counts attempted actions
                 if self._is_aborted or os_interop.is_panic_key_pressed():
                     raise os_interop.EmergencyAbortError("Plan aborted by user (ESC or mouse pull).")
-                plan.current_step_index = step_idx
-                step_no = step_idx + 1
-                turns = step_no
+                turns += 1
+                step_no = turns   # counts every turn
 
                 # 1. OBSERVE: the monitor holding the target window (or the cursor's monitor)
                 target_hwnd = None
@@ -1698,14 +1703,15 @@ class DesktopActionExecutor:
                     raise os_interop.EmergencyAbortError("Plan aborted by user (ESC or mouse pull).")
 
                 visual_check_report = ""
-                if step_idx > 0 and prev_obs is not None:
-                    visual_check_report = self._visual_check_report(plan, step_idx, prev_obs, obs, progress)
+                if prev_obs is not None:
+                    visual_check_report = self._visual_check_report(plan, prev_turn, prev_obs, obs, progress)
 
                 # 2. THINK & SELF-CONFIRM
                 with self.timer.stage("decide"):
                     step = self._decide_next_step(
                         plan=plan,
                         step_idx=step_idx,
+                        turn_idx=turns - 1,
                         max_steps=max_steps,
                         history_lines=history_lines,
                         screenshot_b64=obs.b64,
@@ -1715,14 +1721,15 @@ class DesktopActionExecutor:
                     )
                 if self._is_aborted or os_interop.is_panic_key_pressed():
                     raise os_interop.EmergencyAbortError("Plan aborted by user during vision analysis.")
-                if step_idx > 0 and step.self_check_reason:
-                    log.info("Pink Self-Check [Step %d -> %s]: %s", step_idx, step.self_check, step.self_check_reason)
+                if turns > 1 and step.self_check_reason:
+                    log.info("Pink Self-Check [Step %d -> %s]: %s", turns - 1, step.self_check, step.self_check_reason)
 
                 if step.action_type == "done":
                     verdict = self.policy.review_done(progress, step, step_no)
                     if verdict.kind == "skip":
                         log.warning("Rejected premature action='done' at step %d: required text not typed yet.", step_no)
                         history_lines.append(verdict.note)
+                        skipped += 1
                         continue
                     plan.steps.append(step)
                     step.status = "completed"
@@ -1749,6 +1756,7 @@ class DesktopActionExecutor:
                     return _finish(True, verdict.outcome_state, verdict.summary)
                 if verdict.kind == "skip":
                     history_lines.append(verdict.note)
+                    skipped += 1
                     continue
 
                 # Stale-step guard (REVIEW H6): never act on a screenshot that is too old, a window that lost focus,
@@ -1759,10 +1767,11 @@ class DesktopActionExecutor:
                     log.warning("Skipping step %d (%s on '%s'): %s", step_no, step.action_type, step.target, stale_reason)
                     history_lines.append(f"Step {step_no}: [SKIPPED, NOT EXECUTED] {stale_reason}; re-observing the screen before acting.")
                     self.policy.record_failed(progress)
+                    skipped += 1
                     continue
 
                 plan.steps.append(step)
-                prev_obs = obs
+                prev_obs, prev_turn = obs, turns
 
                 # 3. ACT
                 step.status = "running"
@@ -1831,10 +1840,12 @@ class DesktopActionExecutor:
                 with self.timer.stage("settle"):
                     self._settle(step, obs, self._settle_baseline)
 
-            # Reached max_steps without explicit 'done'
-            if plan.steps:
-                return _finish(False, "unverified", f"Reached maximum steps ({max_steps}) without visual confirmation of completion.")
-            return _finish(False, "failed", "No actions could be taken.")
+            # Reached max_steps or the skipped-turn cap without explicit 'done'
+            if skipped >= MAX_SKIPPED_TURNS:
+                summary = f"Gave up after {skipped} skipped turns: the screen kept changing or the step kept being rejected."
+            else:
+                summary = f"Reached maximum steps ({max_steps}) without visual confirmation of completion."
+            return _finish(False, "unverified" if plan.steps else "failed", summary)
 
         except os_interop.EmergencyAbortError as abort_err:
             log.warning("Desktop execution aborted: %s", abort_err)
@@ -1844,7 +1855,7 @@ class DesktopActionExecutor:
             return _finish(False, "aborted", "Aborted by user.")
 
         except Exception as err:
-            log.error("Desktop execution failed at step %d: %s", plan.current_step_index, err, exc_info=True)
+            log.error("Desktop execution failed at turn %d: %s", turns, err, exc_info=True)
             if plan.steps and plan.current_step_index < len(plan.steps):
                 plan.steps[plan.current_step_index].status = "failed"
                 plan.steps[plan.current_step_index].error_message = str(err)
@@ -1879,7 +1890,7 @@ class DesktopActionExecutor:
         )
 
     @staticmethod
-    def _visual_check_report(plan: DesktopPlan, step_idx: int, prev_obs: Observation, obs: Observation,
+    def _visual_check_report(plan: DesktopPlan, prev_turn: int, prev_obs: Observation, obs: Observation,
                              progress: PlanProgress) -> str:
         """Tell the model how much the screen changed after its previous action (and record it in ``progress``)."""
         if prev_obs.image is None or obs.image is None:
@@ -1893,13 +1904,13 @@ class DesktopActionExecutor:
         g, l = progress.last_global_diff, progress.last_local_diff
         if g < 0.15 and l < 0.35 and not fg_changed:
             return (
-                f"⚠️ VISUAL SELF-CHECK WARNING FOR STEP {step_idx} ({prev_desc}):\n"
+                f"⚠️ VISUAL SELF-CHECK WARNING FOR STEP {prev_turn} ({prev_desc}):\n"
                 f"- Screen pixel change after your action was ALMOST ZERO (global={g:.2f}%, local={l:.2f}%).\n"
                 "- Your click or key press likely MISSED the interactive element or failed to focus the input field!\n"
                 "- Inspect the coordinate grid lines carefully and adjust your [ymin, xmin, ymax, xmax] coordinates (or use a hotkey)!"
             )
         return (
-            f"🔍 VISUAL SELF-CHECK FOR STEP {step_idx} ({prev_desc}):\n"
+            f"🔍 VISUAL SELF-CHECK FOR STEP {prev_turn} ({prev_desc}):\n"
             f"- Screen changed after your action (global diff={g:.2f}%, target region diff={l:.2f}%, window_changed={fg_changed}).\n"
             "- Look at the attached screenshot to CONFIRM FOR YOURSELF:\n"
             "  1. Did your last action achieve what you intended (or did it type into the wrong field / open a confirmation dialog like 'Don't Save')?\n"
@@ -1940,8 +1951,14 @@ class DesktopActionExecutor:
         region_orig_size: Tuple[int, int],
         region_offset: Tuple[int, int],
         visual_check_report: str = "",
+        turn_idx: Optional[int] = None,
     ) -> ActionStep:
-        """Query Gemini Multimodal to inspect the live screenshot, self-verify the previous step, and choose the next action."""
+        """Query Gemini Multimodal to inspect the live screenshot, self-verify the previous step, and choose the next action.
+
+        ``step_idx`` counts attempted actions (the step the model is told it is on); ``turn_idx`` counts every turn and
+        is what the logs and ``on_decision`` get.
+        """
+        turn_idx = step_idx if turn_idx is None else turn_idx
         fg = os_interop.get_foreground_window()
         fg_desc = f"'{fg.title}' [{fg.process_name}]" if fg else "None"
 
@@ -2003,17 +2020,17 @@ class DesktopActionExecutor:
                 step = step_from_decision(parsed, region_orig_size, region_offset)
             except DecisionSchemaError as err:
                 problem = str(err)
-                log.warning("Vision step %d decision rejected (attempt %d): %s", step_idx + 1, attempt + 1, err)
+                log.warning("Vision step %d decision rejected (attempt %d): %s", turn_idx + 1, attempt + 1, err)
                 continue
             if self.on_decision is not None:
                 try:
-                    self.on_decision(step_idx, parsed, screenshot_b64)
+                    self.on_decision(turn_idx, parsed, screenshot_b64)
                 except Exception as err:   # recording must never break a takeover
                     log.debug("on_decision hook failed: %s", err)
             log.info(
                 "Vision Step %d Decision [self_check=%s]: action=%s, target='%s', coords=%s, text=%r, keys=%s "
                 "(reason: %s | thought: %s)",
-                step_idx + 1, step.self_check, step.action_type, step.target, step.coordinates, step.text, step.keys,
+                turn_idx + 1, step.self_check, step.action_type, step.target, step.coordinates, step.text, step.keys,
                 step.self_check_reason, step.thought,
             )
             return step
