@@ -35,6 +35,7 @@ except Exception:
 
 import os_interop
 from pink.ai import protocol
+from pink.takeover.timing import StageTimer
 
 log = logging.getLogger("yellows_pixel_buddies.action_planner")
 
@@ -1426,6 +1427,7 @@ class DesktopActionExecutor:
         self.on_decision = on_decision
         self.observer = observer or Observer()
         self.policy = StepPolicy()
+        self.timer = StageTimer()   # replaced for each execute_plan run
 
     def abort(self) -> None:
         """Signal executor to immediately stop."""
@@ -1594,6 +1596,8 @@ class DesktopActionExecutor:
             plan.summary_message = summary
             return success
 
+        self.timer = StageTimer()
+        turns = 0
         try:
             # Pre-Step: If a specific target_app was requested and is open in the background, bring it forward first
             focused_existing_app = False
@@ -1637,6 +1641,7 @@ class DesktopActionExecutor:
                     raise os_interop.EmergencyAbortError("Plan aborted by user (ESC or mouse pull).")
                 plan.current_step_index = step_idx
                 step_no = step_idx + 1
+                turns = step_no
 
                 # 1. OBSERVE: the monitor holding the target window (or the cursor's monitor)
                 target_hwnd = None
@@ -1648,7 +1653,8 @@ class DesktopActionExecutor:
                     win = os_interop.find_window(plan.target_app)
                     if win:
                         target_hwnd = win.hwnd
-                obs = self.observer.observe(target_hwnd)
+                with self.timer.stage("observe"):
+                    obs = self.observer.observe(target_hwnd)
 
                 if self._is_aborted or os_interop.is_panic_key_pressed():
                     raise os_interop.EmergencyAbortError("Plan aborted by user (ESC or mouse pull).")
@@ -1658,16 +1664,17 @@ class DesktopActionExecutor:
                     visual_check_report = self._visual_check_report(plan, step_idx, prev_obs, obs, progress)
 
                 # 2. THINK & SELF-CONFIRM
-                step = self._decide_next_step(
-                    plan=plan,
-                    step_idx=step_idx,
-                    max_steps=max_steps,
-                    history_lines=history_lines,
-                    screenshot_b64=obs.b64,
-                    region_orig_size=obs.size,
-                    region_offset=obs.offset,
-                    visual_check_report=visual_check_report,
-                )
+                with self.timer.stage("decide"):
+                    step = self._decide_next_step(
+                        plan=plan,
+                        step_idx=step_idx,
+                        max_steps=max_steps,
+                        history_lines=history_lines,
+                        screenshot_b64=obs.b64,
+                        region_orig_size=obs.size,
+                        region_offset=obs.offset,
+                        visual_check_report=visual_check_report,
+                    )
                 if self._is_aborted or os_interop.is_panic_key_pressed():
                     raise os_interop.EmergencyAbortError("Plan aborted by user during vision analysis.")
                 if step_idx > 0 and step.self_check_reason:
@@ -1708,7 +1715,8 @@ class DesktopActionExecutor:
 
                 # Stale-step guard (REVIEW H6): never act on a screenshot that is too old, a window that lost focus,
                 # or a target area that moved while the model was deciding.
-                stale_reason = self._stale_step_reason(step, obs.captured_at, obs.fg_hwnd, obs.image, obs.offset)
+                with self.timer.stage("check"):
+                    stale_reason = self._stale_step_reason(step, obs.captured_at, obs.fg_hwnd, obs.image, obs.offset)
                 if stale_reason:
                     log.warning("Skipping step %d (%s on '%s'): %s", step_no, step.action_type, step.target, stale_reason)
                     history_lines.append(f"Step {step_no}: [SKIPPED, NOT EXECUTED] {stale_reason}; re-observing the screen before acting.")
@@ -1722,14 +1730,15 @@ class DesktopActionExecutor:
                 step.status = "running"
                 if on_step_start:
                     on_step_start(step_idx, step)
-                outcome_desc = self._execute_step(
-                    step=step,
-                    screenshot_b64=obs.b64,
-                    region_orig_size=obs.size,
-                    region_offset=obs.offset,
-                    on_pink_action=on_pink_action,
-                    on_confirm_action=on_confirm_action,
-                )
+                with self.timer.stage("act"):
+                    outcome_desc = self._execute_step(
+                        step=step,
+                        screenshot_b64=obs.b64,
+                        region_orig_size=obs.size,
+                        region_offset=obs.offset,
+                        on_pink_action=on_pink_action,
+                        on_confirm_action=on_confirm_action,
+                    )
 
                 status = step_outcome_status(outcome_desc)
                 if status == "canceled":
@@ -1770,11 +1779,12 @@ class DesktopActionExecutor:
 
                 # Let the UI react before the next confirmation screenshot
                 wait_time = max(0.35, min(3.0, step.wait_s))
-                for _ in range(int(wait_time * 10)):
-                    os_interop.check_emergency_abort()
-                    if self._is_aborted:
-                        raise os_interop.EmergencyAbortError("Plan aborted by user.")
-                    time.sleep(0.1)
+                with self.timer.stage("settle"):
+                    for _ in range(int(wait_time * 10)):
+                        os_interop.check_emergency_abort()
+                        if self._is_aborted:
+                            raise os_interop.EmergencyAbortError("Plan aborted by user.")
+                        time.sleep(0.1)
 
             # Reached max_steps without explicit 'done'
             if plan.steps:
@@ -1794,6 +1804,10 @@ class DesktopActionExecutor:
                 plan.steps[plan.current_step_index].status = "failed"
                 plan.steps[plan.current_step_index].error_message = str(err)
             return _finish(False, "failed", f"Error: {err}")
+
+        finally:
+            # Stage names, counts and milliseconds only: never the goal, targets, typed text or window titles.
+            log.info("Takeover timing: %s turns=%d outcome=%s", self.timer.summary(), turns, plan.outcome_state)
 
     @staticmethod
     def _visual_check_report(plan: DesktopPlan, step_idx: int, prev_obs: Observation, obs: Observation,
@@ -1967,7 +1981,8 @@ class DesktopActionExecutor:
                 log.warning("Sensitive action '%s' on '%s' refused: no confirmation channel.", a_type, step.target)
                 return False
             log.info("Action '%s' on '%s' flagged as sensitive; requesting user confirmation.", a_type, step.target)
-            return bool(on_confirm_action(step, title, proc))
+            with self.timer.stage("confirm"):   # waiting for the user; not counted as "act"
+                return bool(on_confirm_action(step, title, proc))
 
         if self._is_sensitive_action(step, fg_title=fg_title, fg_proc=fg_proc):
             if not _confirm(fg_title, fg_proc):

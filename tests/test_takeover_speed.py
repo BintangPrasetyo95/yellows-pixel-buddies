@@ -1,0 +1,131 @@
+"""Takeover speed work: stage timing. Every executor test uses fake_os_interop: no real input or screen reads."""
+from __future__ import annotations
+
+import logging
+
+import pytest
+from PIL import Image
+
+import action_planner
+import os_interop
+from pink.takeover.timing import StageTimer
+
+ActionStep = action_planner.ActionStep
+
+
+def _run_plan(monkeypatch, steps, on_confirm=None, request="reply to Mom saying on my way", img=None,
+              decide_hook=None, target_app="Desktop"):
+    image = img or Image.new("RGB", (64, 64), "white")
+
+    def fake_capture(*_a, **_k):
+        action_planner._LAST_RAW_SCREENSHOT = image
+        return "ZmFrZQ==", image.width, image.height, (0, 0)
+
+    scripted = iter(steps)
+
+    def fake_decide(*_a, **_k):
+        step = next(scripted, ActionStep(action_type="fail", target="script exhausted"))
+        if decide_hook:
+            decide_hook(step)
+        return step
+
+    monkeypatch.setattr(action_planner, "capture_screen_region", fake_capture)
+    monkeypatch.setattr(action_planner, "ground_ui_element", lambda *a, **k: None)
+    monkeypatch.setattr(action_planner.DesktopActionExecutor, "_decide_next_step", fake_decide)
+    plan = action_planner.create_desktop_plan(intent=request, target_app=target_app, user_request=request)
+    executor = action_planner.DesktopActionExecutor(api_key="test")
+    executor.execute_plan(plan, on_confirm_action=on_confirm)
+    return plan, executor
+
+
+def _timing_lines(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("Takeover timing:")]
+
+
+@pytest.fixture
+def timing_log(caplog):
+    caplog.set_level(logging.INFO, logger=action_planner.log.name)
+    return caplog
+
+
+def test_stage_timer_sums_and_sorts():
+    now = iter([0.0, 1.0, 1.5, 2.0, 5.0, 6.0])   # init, enter/exit, enter/exit, summary
+    t = StageTimer(clock=lambda: next(now))
+    with t.stage("act"):
+        pass
+    with t.stage("decide"):
+        pass
+    assert t.totals == {"act": 0.5, "decide": 3.0}
+    assert t.summary() == "total=6000ms decide=3000ms/1 act=500ms/1"
+
+
+def test_stage_timer_counts_a_stage_that_raises():
+    t = StageTimer()
+    with pytest.raises(ValueError):
+        with t.stage("act"):
+            raise ValueError
+    assert t.counts == {"act": 1}
+
+
+def test_stage_timer_leaves_nested_time_out_of_the_outer_stage():
+    #           init, act in, confirm in/out, confirm in/out (raises), act out, settle in/out
+    now = iter([0.0, 1.0, 2.0, 5.0, 6.0, 8.0, 10.0, 10.0, 11.0])
+    t = StageTimer(clock=lambda: next(now))
+    with pytest.raises(ValueError):
+        with t.stage("act"):
+            with t.stage("confirm"):
+                pass
+            with t.stage("confirm"):
+                raise ValueError
+    with t.stage("settle"):
+        pass
+    assert t.totals == {"act": 4.0, "confirm": 5.0, "settle": 1.0}
+    assert t.counts == {"act": 1, "confirm": 2, "settle": 1}
+
+
+def test_plan_logs_one_private_timing_line(monkeypatch, fake_os_interop, no_sleep, timing_log):
+    steps = [ActionStep(action_type="type_text", target="notes", text="secret words", press_enter=True),
+             ActionStep(action_type="done", target="secret words sent")]
+    plan, _ = _run_plan(monkeypatch, steps, on_confirm=lambda *a: True, request="type secret words in notes")
+    assert plan.success
+    lines = _timing_lines(timing_log)
+    assert len(lines) == 1
+    for stage in ("observe", "decide", "check", "act", "confirm", "settle"):
+        assert f" {stage}=" in lines[0]
+    assert lines[0].endswith("turns=2 outcome=success")
+    assert "secret" not in lines[0] and "notes" not in lines[0]
+
+
+def test_post_click_reconfirm_is_timed_as_confirm(monkeypatch, fake_os_interop, no_sleep):
+    shell = os_interop.WindowInfo(hwnd=7, title="Command Prompt", process_id=5007, process_name="cmd.exe",
+                                  bounds=(0, 0, 800, 600), is_minimized=False, is_cloaked=False)
+
+    def click(*_a, **_k):
+        fake_os_interop.foreground = shell   # only the window focused by the click makes the typing sensitive
+
+    fake_os_interop.click_mouse = click
+    step = ActionStep(action_type="click_and_type", target="Message box", text="hi", coordinates=(10, 10))
+    _, executor = _run_plan(monkeypatch, [step], on_confirm=lambda *a: True)
+    assert executor.timer.counts["confirm"] == 1
+
+
+def test_skipped_turns_count_and_a_failed_plan_logs_once(monkeypatch, fake_os_interop, no_sleep, timing_log):
+    # "done" before the required text is typed is rejected (a skipped turn), then the model gives up
+    steps = [ActionStep(action_type="done"), ActionStep(action_type="fail", target="nope")]
+    _run_plan(monkeypatch, steps)
+    lines = _timing_lines(timing_log)
+    assert len(lines) == 1 and lines[0].endswith("turns=2 outcome=failed")
+
+
+def test_aborted_plan_logs_once(monkeypatch, fake_os_interop, no_sleep, timing_log):
+    _run_plan(monkeypatch, [ActionStep(action_type="press_key", key="tab")],
+              decide_hook=lambda _step: setattr(fake_os_interop, "panic", True))
+    lines = _timing_lines(timing_log)
+    assert len(lines) == 1 and lines[0].endswith("turns=1 outcome=aborted")
+
+
+def test_simple_open_early_finish_logs_once(monkeypatch, fake_os_interop, no_sleep, timing_log):
+    plan, _ = _run_plan(monkeypatch, [], request="open notepad", target_app="notepad")
+    assert plan.success
+    lines = _timing_lines(timing_log)
+    assert len(lines) == 1 and " turns=0 " in lines[0]
