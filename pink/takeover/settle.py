@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 POLL_S = 0.1
 STABLE_FOR_S = 0.2        # normal steps
-STABLE_FOR_SLOW_S = 0.4   # steps whose wait_s >= 1.0: focus, Enter, Win
+STABLE_FOR_SLOW_S = 0.4   # steps whose wait_s >= 1.0 (focus, Enter, Win), and final steps
 
 
 def wait_for_settle(

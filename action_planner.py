@@ -558,8 +558,8 @@ _http_local = threading.local()
 def _http_post(url: str, **kwargs) -> requests.Response:
     """POST over this thread's kept-alive session, so each call doesn't redo the HTTPS handshake.
 
-    One session per thread because Session is not documented as thread-safe. Nothing is stored on it: the API key
-    goes in each request's headers.
+    One session per thread because Session is not documented as thread-safe. The API key is never stored on the
+    session: it goes in each request's headers.
     """
     session = getattr(_http_local, "session", None)
     if session is None:
@@ -584,7 +584,8 @@ def _call_gemini_json(
     With ``response_schema`` Gemini is asked for ``application/json`` matching it (REVIEW M3); if a model rejects
     the schema (HTTP 400) the call is retried once without it. A reply cut off at the token limit is re-asked once
     with twice the budget instead of being half-parsed. A dropped connection (usually a pooled one gone stale) gets one
-    retry of the same model per call; timeouts move straight to the next model.
+    retry of the same model per call. Connect timeouts, and read timeouts while waiting for the reply, move straight to
+    the next model; a timeout while the reply body downloads arrives as ConnectionError and gets that one retry.
     """
     if not api_key:
         log.warning("No Gemini API key provided for vision agent.")
