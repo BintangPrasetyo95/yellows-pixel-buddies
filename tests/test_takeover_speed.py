@@ -343,6 +343,12 @@ def test_executor_settle_wait_length(monkeypatch, fake_os_interop, action, wait_
     assert elapsed == pytest.approx(expected)
 
 
+def test_final_step_settles_like_a_slow_one(monkeypatch, fake_os_interop):
+    step = ActionStep(action_type="click", wait_s=0.65, done_after_this=True)
+    elapsed, _ = _executor_settle(monkeypatch, step, B)
+    assert elapsed == pytest.approx(0.5)
+
+
 @pytest.mark.parametrize("wait_s,expected", [(0.0, 0.35), (9.0, 3.0)], ids=["lower", "upper"])
 def test_executor_settle_clamps_the_wait(monkeypatch, fake_os_interop, wait_s, expected):
     elapsed, _ = _executor_settle(monkeypatch, ActionStep(action_type="click", wait_s=wait_s), A)   # never changes
@@ -503,6 +509,25 @@ def test_key_step_ends_early_once_the_app_reacts(monkeypatch, fake_os_interop):
     _, waits, executor = _run_settle_plan(monkeypatch, fake_os_interop, _tab(1.0), after_input=B, later=C)
     assert waits == [(True, pytest.approx(0.5))]
     assert executor.timer.counts["baseline"] == 1 and executor.timer.counts["settle"] == 1
+
+
+@pytest.mark.parametrize("how", ["esc", "abort_flag"])
+@pytest.mark.parametrize("action", ["click", "double_click", "right_click"])
+def test_abort_during_the_click_baseline_grab_stops_the_click(monkeypatch, fake_os_interop, no_sleep, how, action):
+    real_grab, grabs = action_planner.DesktopActionExecutor._grab_monitor, []
+
+    def grab(self, offset, size):
+        grabs.append(1)
+        if how == "esc":
+            fake_os_interop.panic = True
+        else:
+            self._is_aborted = True
+        return real_grab(offset, size)
+
+    monkeypatch.setattr(action_planner.DesktopActionExecutor, "_grab_monitor", grab)
+    plan, _ = _run_plan(monkeypatch, [_click(action=action)], request="look around")
+    assert grabs == [1] and "click_mouse" not in fake_os_interop.names()
+    assert plan.outcome_state == "aborted" and [s.status for s in plan.steps] == ["aborted"]
 
 
 def test_failed_click_grab_is_not_retried(monkeypatch, fake_os_interop, no_sleep):

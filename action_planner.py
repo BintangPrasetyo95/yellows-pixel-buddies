@@ -1918,7 +1918,7 @@ class DesktopActionExecutor:
             grab=lambda: self._grab_monitor(obs.offset, obs.size),
             baseline=baseline,
             max_wait_s=max(0.35, min(3.0, step.wait_s)),
-            stable_for_s=STABLE_FOR_SLOW_S if step.wait_s >= 1.0 else STABLE_FOR_S,
+            stable_for_s=STABLE_FOR_SLOW_S if step.wait_s >= 1.0 or step.done_after_this else STABLE_FOR_S,
             changed=lambda a, b: compute_visual_diff(a, b)[0] >= 0.15,
             check_abort=self._check_abort,
             sleep=time.sleep,
@@ -2171,6 +2171,7 @@ class DesktopActionExecutor:
                     inp.move(cx, cy, duration_s=0.32, steps=26)
                 if before_click and a_type in CLICK_ACTIONS:
                     before_click()   # after any confirmation, target lookup and hover: only the click's effect counts
+                    self._check_abort()   # the grab takes a moment: Esc during it must stop the click
                 if a_type == "double_click":
                     inp.click(cx, cy, button="left", clicks=2, interval_s=0.06)
                     return f"Double-clicked '{step.target}' at ({cx}, {cy})"
