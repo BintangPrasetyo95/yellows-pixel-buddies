@@ -1,8 +1,9 @@
-"""Takeover speed work: stage timing, connection reuse. Every executor test uses fake_os_interop: no real input or screen reads."""
+"""Takeover speed work: stage timing, connection reuse, settle wait. Every executor test uses fake_os_interop: no real input or screen reads."""
 from __future__ import annotations
 
 import logging
 import threading
+import types
 
 import pytest
 import requests
@@ -10,6 +11,7 @@ from PIL import Image
 
 import action_planner
 import os_interop
+from pink.takeover import settle
 from pink.takeover.timing import StageTimer
 
 ActionStep = action_planner.ActionStep
@@ -222,3 +224,143 @@ def test_timeouts_are_not_retried_on_the_same_model(monkeypatch, error):
     out, urls = _call_with_failures(monkeypatch, error())
     assert out == {"action": "wait"}
     assert len(urls) == 2 and urls[0] != urls[1]
+
+
+# ---------------------------------------------------------------------------
+# Settle wait
+# ---------------------------------------------------------------------------
+A, B, C = (Image.new("RGB", (64, 64), color) for color in ("black", "white", "gray"))
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def _settle_run(frames, max_wait_s, stable_for_s, baseline=A, grab_cost=0.0):
+    """Feed `frames` (the last one repeats) to wait_for_settle; return (result, elapsed seconds)."""
+    clock, pending = FakeClock(), list(frames)
+
+    def grab():
+        clock.now += grab_cost
+        return pending.pop(0) if len(pending) > 1 else pending[0]
+
+    result = settle.wait_for_settle(grab, baseline, max_wait_s, stable_for_s, lambda a, b: a is not b,
+                                    lambda: None, clock.sleep, clock)
+    return result, clock.now
+
+
+def test_settles_early_after_change():
+    result, elapsed = _settle_run([B], 1.0, 0.2)
+    assert result is True and elapsed <= 0.4
+
+
+@pytest.mark.parametrize("frames,baseline", [
+    ([A], A),               # unchanged screen
+    ([B, C] * 10, A),       # constant motion
+    ([B, A], A),            # went back to the baseline and stayed
+    ([None], A),            # failed grab
+    ([B], None),            # nothing to compare with
+], ids=["unchanged", "motion", "back_to_baseline", "failed_grab", "no_baseline"])
+def test_waits_full_time(frames, baseline):
+    result, elapsed = _settle_run(frames, 0.65, 0.2, baseline=baseline)
+    assert result is False and elapsed == pytest.approx(0.65)
+
+
+def test_blank_frame_is_not_settled():
+    result, elapsed = _settle_run([B, B, C], 1.0, 0.4)
+    assert result is True and elapsed == pytest.approx(0.7)   # C first seen at 0.3, then 0.4 s of it
+
+
+def test_failed_grab_restarts_the_stable_period():
+    result, elapsed = _settle_run([B, B, None, B], 1.0, 0.2)
+    assert result is True and elapsed == pytest.approx(0.6)
+
+
+def test_slow_grabs_never_exceed_the_limit():
+    result, elapsed = _settle_run([A], 0.65, 0.2, grab_cost=0.3)
+    assert result is False and elapsed <= 0.65 + 0.3
+
+
+def test_noop_sleep_is_bounded_by_the_poll_limit():
+    polls = []
+    result = settle.wait_for_settle(lambda: A, A, 0.65, 0.2, lambda a, b: a is not b,
+                                    lambda: None, polls.append, lambda: 0.0)
+    assert result is False and len(polls) == 7
+
+
+def _executor_settle(monkeypatch, fake, step, frames, offset=(0, 0), executor=None):
+    """Run _settle on a fake clock; return (seconds waited, bboxes grabbed)."""
+    clock, bboxes = FakeClock(), []
+
+    def grab(bbox):
+        bboxes.append(bbox)
+        return frames
+
+    monkeypatch.setattr(action_planner, "_grab_settle_frame", grab)
+    monkeypatch.setattr(action_planner, "time", types.SimpleNamespace(sleep=clock.sleep, monotonic=clock))
+    obs = action_planner.Observation(b64="", image=A, size=A.size, offset=offset, fg_hwnd=None, fg_desc="",
+                                     captured_at=0.0)
+    (executor or action_planner.DesktopActionExecutor(api_key="test"))._settle(step, obs)
+    return clock.now, bboxes
+
+
+@pytest.mark.parametrize("action,wait_s,expected", [
+    ("click", 0.65, 0.3),      # normal step: change seen at 0.1, stable 0.2 s
+    ("click", 1.0, 0.5),       # slow step: stable 0.4 s
+    ("wait", 1.0, 1.0),        # an explicit wait is never cut short
+    ("wait", 0.0, 0.35),       # today's lower clamp
+    ("wait", 9.0, 3.0),        # today's upper clamp
+])
+def test_executor_settle_wait_length(monkeypatch, fake_os_interop, action, wait_s, expected):
+    elapsed, _ = _executor_settle(monkeypatch, fake_os_interop, ActionStep(action_type=action, wait_s=wait_s), B)
+    assert elapsed == pytest.approx(expected)
+
+
+def test_executor_settle_grabs_the_observed_monitor(monkeypatch, fake_os_interop):
+    _, bboxes = _executor_settle(monkeypatch, fake_os_interop, ActionStep(action_type="click"), B, offset=(-1920, 40))
+    assert set(bboxes) == {(-1920, 40, -1856, 104)}
+
+
+def test_executor_settle_honors_abort_flag(monkeypatch, fake_os_interop):
+    executor = action_planner.DesktopActionExecutor(api_key="test")
+    executor._is_aborted = True
+    with pytest.raises(os_interop.EmergencyAbortError):
+        _executor_settle(monkeypatch, fake_os_interop, ActionStep(action_type="click"), B, executor=executor)
+
+
+def test_abort_during_settle_stops_the_plan(monkeypatch, fake_os_interop, no_sleep):
+    grabs = []
+
+    def grab(_bbox):
+        grabs.append(len(fake_os_interop.calls))
+        fake_os_interop.panic = True
+
+    monkeypatch.setattr(action_planner, "_grab_settle_frame", grab)
+    steps = [ActionStep(action_type="press_key", key="tab"), ActionStep(action_type="press_key", key="tab")]
+    plan, _ = _run_plan(monkeypatch, steps)
+    assert plan.outcome_state == "aborted"
+    assert len(grabs) == 1   # the wait itself stopped, not just the next turn
+    assert fake_os_interop.names().count("press_key") == 1 and len(fake_os_interop.calls) == grabs[0]
+
+
+def test_settle_grab_returns_the_raw_monitor_image(monkeypatch):
+    calls, before = [], action_planner._LAST_RAW_SCREENSHOT
+    monkeypatch.setattr(action_planner.ImageGrab, "grab", lambda **kw: calls.append(kw) or B)
+    assert action_planner._grab_settle_frame((0, 0, 64, 64)) is B
+    assert calls == [{"bbox": (0, 0, 64, 64), "all_screens": True}]
+    assert action_planner._LAST_RAW_SCREENSHOT is before
+
+
+def test_settle_grab_failure_returns_none(monkeypatch):
+    def fail(**_kw):
+        raise OSError("no display")
+
+    monkeypatch.setattr(action_planner.ImageGrab, "grab", fail)
+    assert action_planner._grab_settle_frame((0, 0, 64, 64)) is None

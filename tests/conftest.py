@@ -68,9 +68,12 @@ def fake_os_interop(monkeypatch: pytest.MonkeyPatch):
 
     fake = FakeOsInterop()
     monkeypatch.setattr(action_planner, "os_interop", fake)
-    # The stale-target check grabs a screen patch: tests set ``fake.screen_patches`` instead of reading the real screen.
+    # The stale-target check and the settle wait grab the screen: tests set ``fake.screen_patches`` /
+    # ``fake.settle_frames`` instead of reading the real screen.
     monkeypatch.setattr(action_planner, "_grab_patch",
                         lambda bbox: fake.screen_patches.pop(0) if fake.screen_patches else None)
+    monkeypatch.setattr(action_planner, "_grab_settle_frame",
+                        lambda bbox: fake.settle_frames.pop(0) if fake.settle_frames else None)
     return fake
 
 

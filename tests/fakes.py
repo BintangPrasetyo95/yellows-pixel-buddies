@@ -34,6 +34,7 @@ class FakeOsInterop:
         self.cursor = (0, 0)
         self.monitor = (0, 0, 1920, 1080)
         self.screen_patches: List[Any] = []   # images returned by action_planner._grab_patch, in order
+        self.settle_frames: List[Any] = []   # same, for action_planner._grab_settle_frame
 
     # ---- recorded side effects -------------------------------------------------------------
     def __getattr__(self, name: str) -> Any:

@@ -35,6 +35,7 @@ except Exception:
 
 import os_interop
 from pink.ai import protocol
+from pink.takeover.settle import STABLE_FOR_S, STABLE_FOR_SLOW_S, wait_for_settle
 from pink.takeover.timing import StageTimer
 
 log = logging.getLogger("yellows_pixel_buddies.action_planner")
@@ -951,6 +952,16 @@ def _grab_patch(bbox: Tuple[int, int, int, int]) -> Optional[Image.Image]:
         return None
 
 
+def _grab_settle_frame(bbox: Tuple[int, int, int, int]) -> Optional[Image.Image]:
+    """Grab the whole monitor for the settle wait (None if it can't be captured); leaves _LAST_RAW_SCREENSHOT alone."""
+    try:
+        with os_interop.ensure_input_desktop():
+            return ImageGrab.grab(bbox=bbox, all_screens=True)
+    except Exception as err:  # noqa: BLE001 - without a frame the wait just runs to its full length
+        log.debug("Settle frame grab failed: %s", err)
+        return None
+
+
 def _patch_change_pct(a: Image.Image, b: Image.Image) -> float:
     if a.size != b.size:
         return 100.0
@@ -1800,13 +1811,8 @@ class DesktopActionExecutor:
                     return _finish(True, "success", f"Opened {step.target}.")
 
                 # Let the UI react before the next confirmation screenshot
-                wait_time = max(0.35, min(3.0, step.wait_s))
                 with self.timer.stage("settle"):
-                    for _ in range(int(wait_time * 10)):
-                        os_interop.check_emergency_abort()
-                        if self._is_aborted:
-                            raise os_interop.EmergencyAbortError("Plan aborted by user.")
-                        time.sleep(0.1)
+                    self._settle(step, obs)
 
             # Reached max_steps without explicit 'done'
             if plan.steps:
@@ -1830,6 +1836,26 @@ class DesktopActionExecutor:
         finally:
             # Stage names, counts and milliseconds only: never the goal, targets, typed text or window titles.
             log.info("Takeover timing: %s turns=%d outcome=%s", self.timer.summary(), turns, plan.outcome_state)
+
+    def _settle(self, step: ActionStep, obs: Observation) -> None:
+        """Wait after ``step`` until the screen has changed and stopped moving, at most step.wait_s (0.35..3 s)."""
+        def check_abort() -> None:
+            os_interop.check_emergency_abort()
+            if self._is_aborted:
+                raise os_interop.EmergencyAbortError("Plan aborted by user.")
+
+        (left, top), (width, height) = obs.offset, obs.size   # same rectangle as obs.image, so sizes match
+        bbox = (left, top, left + width, top + height)
+        wait_for_settle(
+            grab=lambda: _grab_settle_frame(bbox),
+            baseline=None if step.action_type == "wait" else obs.image,   # an explicit wait is never cut short
+            max_wait_s=max(0.35, min(3.0, step.wait_s)),
+            stable_for_s=STABLE_FOR_SLOW_S if step.wait_s >= 1.0 else STABLE_FOR_S,
+            changed=lambda a, b: compute_visual_diff(a, b)[0] >= 0.15,
+            check_abort=check_abort,
+            sleep=time.sleep,
+            clock=time.monotonic,
+        )
 
     @staticmethod
     def _visual_check_report(plan: DesktopPlan, step_idx: int, prev_obs: Observation, obs: Observation,
