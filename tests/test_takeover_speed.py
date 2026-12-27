@@ -533,6 +533,9 @@ def test_explicit_wait_is_never_cut_short_or_grabbed(monkeypatch, fake_os_intero
 # ---------------------------------------------------------------------------
 # Step limit: skipped turns (nothing attempted) don't count
 # ---------------------------------------------------------------------------
+GAVE_UP = "The screen kept changing or I kept repeating a step, so I stopped."
+
+
 def _key(target="tab"):
     return ActionStep(action_type="press_key", key="tab", target=target)
 
@@ -562,18 +565,46 @@ def test_skipped_turns_are_capped(monkeypatch, fake_os_interop, no_sleep, timing
     plan, _ = _run_plan(monkeypatch, [_early_done() for _ in range(20)], decide_hook=decided.append)
     assert len(decided) == action_planner.MAX_SKIPPED_TURNS == 5
     assert plan.success is False and plan.outcome_state == "failed"
-    assert "screen kept changing" in plan.summary_message
+    assert plan.summary_message == GAVE_UP and len(GAVE_UP) <= 75   # the bubble shows 75 characters
     assert _timing_lines(timing_log)[0].endswith("turns=5 outcome=failed")
 
 
-def test_every_kind_of_skip_counts_toward_the_cap_even_between_actions(monkeypatch, fake_os_interop, no_sleep):
+def test_every_kind_of_skip_counts_toward_the_cap(monkeypatch, fake_os_interop, no_sleep):
     _script_skips(monkeypatch)
     decided = []
-    steps = [_early_done(), _key("stale"), _key("one"), _key("blocked"), _early_done(), _key("stale"), _key("never")]
+    steps = [_key("one"), _early_done(), _key("stale"), _key("blocked"), _early_done(), _key("stale"), _key("never")]
     plan, _ = _run_plan(monkeypatch, steps, decide_hook=decided.append)
     assert len(decided) == 6
     assert fake_os_interop.names().count("press_key") == 1
-    assert plan.success is False and plan.outcome_state == "unverified"
+    assert plan.success is False and plan.outcome_state == "unverified" and plan.summary_message == GAVE_UP
+
+
+@pytest.mark.parametrize("action,status", [
+    (_key("one"), "completed"),
+    (ActionStep(action_type="click", target="missing button"), "failed"),   # never found, but attempted
+], ids=["executed", "failed"])
+def test_an_attempted_action_resets_the_skip_count(monkeypatch, fake_os_interop, no_sleep, action, status):
+    _script_skips(monkeypatch)
+    skips = [_key("stale") for _ in range(4)]
+    plan, _ = _run_plan(monkeypatch, [*skips, action, *skips, _key("two"), ActionStep(action_type="fail", target="end")])
+    assert [s.status for s in plan.steps] == [status, "completed", "failed"]
+    assert plan.summary_message == "end"
+
+
+def test_total_turns_are_bounded(monkeypatch, fake_os_interop, no_sleep, timing_log):
+    _script_skips(monkeypatch)
+    decided = []
+    steps = [_key(target) for _ in range(10) for target in ("stale", "stale", "stale", "go")]   # never 5 skips in a row
+    plan, _ = _run_plan(monkeypatch, steps, max_steps=4, decide_hook=decided.append)
+    assert len(decided) == 8 and len(plan.steps) == 2
+    assert plan.success is False and plan.outcome_state == "unverified" and plan.summary_message == GAVE_UP
+    assert _timing_lines(timing_log)[0].endswith("turns=8 outcome=unverified")
+
+
+def test_step_limit_reached_on_the_last_allowed_turn_is_reported_as_the_step_limit(monkeypatch, fake_os_interop, no_sleep):
+    _script_skips(monkeypatch)
+    plan, _ = _run_plan(monkeypatch, [_key("stale"), _key("one"), _key("stale"), _key("two")], max_steps=2)
+    assert len(plan.steps) == 2 and "maximum steps (2)" in plan.summary_message
 
 
 def test_failed_actions_still_count(monkeypatch, fake_os_interop, no_sleep):

@@ -61,7 +61,8 @@ BROWSER_POLL_S = 0.1
 BROWSER_POLLS = 30       # up to 3 s for a browser to come to the front after opening a website directly
 ALREADY_OPENED_NOTE = ("The requested website was already opened in the default browser. Look for it, or wait for it to "
                        "load, before opening it again.")   # no address or site name
-MAX_SKIPPED_TURNS = 5   # turns where nothing was attempted, per plan; they don't use up max_steps
+MAX_SKIPPED_TURNS = 5   # turns in a row where nothing was attempted; they don't use up max_steps
+GAVE_UP_SUMMARY = "The screen kept changing or I kept repeating a step, so I stopped."   # the bubble shows 75 characters
 CONFIRM_TIMEOUT_S = 45.0        # how long a takeover confirmation waits for the user before denying
 # A decision older than this is never acted on: the screen it was made from is too stale (REVIEW H6).
 STEP_DECISION_BUDGET_S = 30.0
@@ -1614,8 +1615,8 @@ class DesktopActionExecutor:
         """Run the closed-loop Vision Cursor Agent until task completion, max_steps, or abort.
 
         Each iteration: Observer.observe() -> _decide_next_step() -> StepPolicy guards -> stale-step check ->
-        _execute_step() -> StepPolicy bookkeeping (plan 5.3). max_steps limits attempted actions; turns where nothing
-        was attempted are limited by MAX_SKIPPED_TURNS.
+        _execute_step() -> StepPolicy bookkeeping (plan 5.3). max_steps limits attempted actions, MAX_SKIPPED_TURNS
+        limits turns in a row where nothing was attempted, and 2 * max_steps limits all turns.
         """
         if self._is_aborted:
             plan.is_finished = True
@@ -1697,9 +1698,9 @@ class DesktopActionExecutor:
             max_steps = max(2, min(12, plan.max_steps or MAX_VISION_STEPS))
             prev_obs: Optional[Observation] = None
             prev_turn = 0   # the turn prev_obs was taken on, as numbered in history_lines
-            skipped = 0
+            skipped = 0   # turns in a row
 
-            while len(plan.steps) < max_steps and skipped < MAX_SKIPPED_TURNS:
+            while len(plan.steps) < max_steps and skipped < MAX_SKIPPED_TURNS and turns < 2 * max_steps:
                 # Set before the abort check: until a step is appended this points past the end, so nothing is marked.
                 step_idx = plan.current_step_index = len(plan.steps)   # counts attempted actions
                 if self._is_aborted or os_interop.is_panic_key_pressed():
@@ -1792,6 +1793,7 @@ class DesktopActionExecutor:
                     continue
 
                 plan.steps.append(step)
+                skipped = 0
                 prev_obs, prev_turn = obs, turns
 
                 # 3. ACT
@@ -1861,9 +1863,9 @@ class DesktopActionExecutor:
                 with self.timer.stage("settle"):
                     self._settle(step, obs, self._settle_baseline)
 
-            # Reached max_steps or the skipped-turn cap without explicit 'done'
-            if skipped >= MAX_SKIPPED_TURNS:
-                summary = f"Gave up after {skipped} skipped turns: the screen kept changing or the step kept being rejected."
+            # Reached max_steps, the skipped-turn cap or the total-turn limit without explicit 'done'
+            if len(plan.steps) < max_steps:
+                summary = GAVE_UP_SUMMARY
             else:
                 summary = f"Reached maximum steps ({max_steps}) without visual confirmation of completion."
             return _finish(False, "unverified" if plan.steps else "failed", summary)
