@@ -129,3 +129,20 @@ def test_simple_open_early_finish_logs_once(monkeypatch, fake_os_interop, no_sle
     assert plan.success
     lines = _timing_lines(timing_log)
     assert len(lines) == 1 and " turns=0 " in lines[0]
+
+
+def test_target_lookup_is_timed_as_ground(monkeypatch, fake_os_interop, no_sleep):
+    box = action_planner.GroundedBox(0, 0, 10, 10, "OK", 1.0, pixel_x=30, pixel_y=40, pixel_width=4, pixel_height=4)
+    monkeypatch.setattr(action_planner, "ground_ui_element", lambda **_k: box)
+    executor = action_planner.DesktopActionExecutor(api_key="test")
+
+    step = ActionStep(action_type="click", target="OK button")
+    out = executor._execute_step(step, "ZmFrZQ==", (64, 64), (0, 0))
+    assert out == "Clicked 'OK button' at (30, 40)"
+    assert step.coordinates == (30, 40) and step.grounded_box is box
+    assert executor.timer.counts == {"ground": 1}
+
+    # a step that already has coordinates makes no lookup call
+    executor._execute_step(ActionStep(action_type="click", target="OK button", coordinates=(1, 2)),
+                           "ZmFrZQ==", (64, 64), (0, 0))
+    assert executor.timer.counts == {"ground": 1}

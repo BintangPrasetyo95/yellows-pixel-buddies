@@ -2021,13 +2021,14 @@ class DesktopActionExecutor:
             coords = step.coordinates
             if a_type != "type_text" and coords is None and step.target:
                 # Try one explicit grounding call for the target element
-                box = ground_ui_element(
-                    screenshot_b64=screenshot_b64,
-                    target_description=step.target,
-                    api_key=self.api_key,
-                    region_orig_size=region_orig_size,
-                    region_offset=region_offset,
-                )
+                with self.timer.stage("ground"):   # a second Gemini call: not counted as "act"
+                    box = ground_ui_element(
+                        screenshot_b64=screenshot_b64,
+                        target_description=step.target,
+                        api_key=self.api_key,
+                        region_orig_size=region_orig_size,
+                        region_offset=region_offset,
+                    )
                 if box:
                     step.grounded_box = box
                     coords = (box.pixel_x, box.pixel_y)
