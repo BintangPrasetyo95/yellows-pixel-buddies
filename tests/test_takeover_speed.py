@@ -1,9 +1,11 @@
-"""Takeover speed work: stage timing. Every executor test uses fake_os_interop: no real input or screen reads."""
+"""Takeover speed work: stage timing, connection reuse. Every executor test uses fake_os_interop: no real input or screen reads."""
 from __future__ import annotations
 
 import logging
+import threading
 
 import pytest
+import requests
 from PIL import Image
 
 import action_planner
@@ -146,3 +148,77 @@ def test_target_lookup_is_timed_as_ground(monkeypatch, fake_os_interop, no_sleep
     executor._execute_step(ActionStep(action_type="click", target="OK button", coordinates=(1, 2)),
                            "ZmFrZQ==", (64, 64), (0, 0))
     assert executor.timer.counts == {"ground": 1}
+
+
+def _gemini_ok():
+    class Reply:
+        status_code = 200
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": '{"action": "wait"}'}]}}]}
+
+    return Reply()
+
+
+def test_http_post_reuses_one_session_per_thread(monkeypatch):
+    sessions = []
+
+    class FakeSession:
+        def __init__(self):
+            self.calls = []
+            sessions.append(self)
+
+        def post(self, url, **kwargs):
+            self.calls.append((url, kwargs))
+            return url
+
+    monkeypatch.setattr(action_planner.requests, "Session", FakeSession)
+    monkeypatch.setattr(action_planner, "_http_local", threading.local())   # forget sessions cached earlier
+
+    assert action_planner._http_post("a", headers={"x": "1"}) == "a"
+    action_planner._http_post("b")
+    assert len(sessions) == 1
+    assert sessions[0].calls == [("a", {"headers": {"x": "1"}}), ("b", {})]
+
+    worker = threading.Thread(target=action_planner._http_post, args=("c",))
+    worker.start()
+    worker.join()
+    assert len(sessions) == 2 and sessions[1].calls == [("c", {})]
+
+
+def _call_with_failures(monkeypatch, *errors):
+    """Run one Gemini call whose first requests raise `errors`; return (result, URLs tried)."""
+    pending, urls = list(errors), []
+
+    def post(url, **_kwargs):
+        urls.append(url)
+        if pending:
+            raise pending.pop(0)
+        return _gemini_ok()
+
+    monkeypatch.setattr(action_planner, "_http_post", post)
+    return action_planner._call_gemini_json("s", "u", None, "k"), urls
+
+
+def test_dropped_connection_retries_same_model_once(monkeypatch):
+    out, urls = _call_with_failures(monkeypatch, requests.exceptions.ConnectionError())
+    assert out == {"action": "wait"}
+    assert len(urls) == 2 and urls[0] == urls[1]
+
+
+def test_second_dropped_connection_moves_to_next_model(monkeypatch):
+    out, urls = _call_with_failures(monkeypatch, *[requests.exceptions.ConnectionError() for _ in range(2)])
+    assert out == {"action": "wait"}
+    assert len(urls) == 3 and urls[0] == urls[1] != urls[2]
+
+
+def test_only_one_same_model_retry_per_call(monkeypatch):
+    _, urls = _call_with_failures(monkeypatch, *[requests.exceptions.ConnectionError() for _ in range(3)])
+    assert len(urls) == 4 and urls[0] == urls[1] and len(set(urls[1:])) == 3
+
+
+@pytest.mark.parametrize("error", [requests.exceptions.ReadTimeout, requests.exceptions.ConnectTimeout])
+def test_timeouts_are_not_retried_on_the_same_model(monkeypatch, error):
+    out, urls = _call_with_failures(monkeypatch, error())
+    assert out == {"action": "wait"}
+    assert len(urls) == 2 and urls[0] != urls[1]

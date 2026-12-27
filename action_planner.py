@@ -542,6 +542,21 @@ Where:
 DO NOT include any commentary or text outside the JSON block."""
 
 
+_http_local = threading.local()
+
+
+def _http_post(url: str, **kwargs) -> requests.Response:
+    """POST over this thread's kept-alive session, so each call doesn't redo the HTTPS handshake.
+
+    One session per thread because Session is not documented as thread-safe. Nothing is stored on it: the API key
+    goes in each request's headers.
+    """
+    session = getattr(_http_local, "session", None)
+    if session is None:
+        session = _http_local.session = requests.Session()
+    return session.post(url, **kwargs)
+
+
 def _call_gemini_json(
     system_prompt: str,
     user_prompt: str,
@@ -558,7 +573,8 @@ def _call_gemini_json(
 
     With ``response_schema`` Gemini is asked for ``application/json`` matching it (REVIEW M3); if a model rejects
     the schema (HTTP 400) the call is retried once without it. A reply cut off at the token limit is re-asked once
-    with twice the budget instead of being half-parsed.
+    with twice the budget instead of being half-parsed. A dropped connection (usually a pooled one gone stale) gets one
+    retry of the same model per call; timeouts move straight to the next model.
     """
     if not api_key:
         log.warning("No Gemini API key provided for vision agent.")
@@ -602,6 +618,7 @@ def _call_gemini_json(
     raw_response_text = ""
     truncated = False
     schema_dropped = False
+    reconnected = False
 
     i = 0
     while i < len(models_to_try):
@@ -609,7 +626,7 @@ def _call_gemini_json(
         i += 1
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{attempt_model}:generateContent"
         try:
-            resp = requests.post(
+            resp = _http_post(
                 url,
                 headers=headers,
                 json=payload,
@@ -659,6 +676,11 @@ def _call_gemini_json(
         except Exception as e:
             # Log only exception type name and message; NEVER log raw URL to prevent credential leakage
             log.warning("Vision model '%s' request failed: %s", attempt_model, type(e).__name__)
+            # ConnectTimeout subclasses ConnectionError, but it means the host is slow, not that the pool went stale.
+            if (not reconnected and isinstance(e, requests.exceptions.ConnectionError)
+                    and not isinstance(e, requests.exceptions.ConnectTimeout)):
+                reconnected = True
+                i -= 1
             continue
 
     if not raw_response_text:
