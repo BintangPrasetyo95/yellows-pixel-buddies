@@ -183,7 +183,7 @@ import voice_service
 # =============================================================================
 
 # --- Application Metadata & Auto-Update --------------------------------------
-APP_VERSION = "0.9.9.0"
+APP_VERSION = "0.9.9.1"
 GITHUB_REPO = "BintangPrasetyo95/yellows-pixel-buddies"
 
 # --- Paths & Sprites ---------------------------------------------------------
