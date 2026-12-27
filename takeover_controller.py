@@ -26,6 +26,7 @@ from PyQt5.QtWidgets import QDialog, QLabel, QPlainTextEdit, QPushButton, QVBoxL
 import action_planner
 import os_interop
 import takeover_gate
+from pink.takeover.sites import simple_site_url
 
 log = logging.getLogger("yellows_pixel_buddies.takeover_controller")
 
@@ -124,6 +125,7 @@ class TakeoverController(QObject):
             target_app=action_data.get("app") or "",
             user_request=user_request or intent,
             context_notes=self._recent_context(),
+            direct_url=simple_site_url(user_request),   # the user's own words only: the model writes ``intent``
         )
         self.latch = os_interop.reset_panic_abort()            # a fresh latch for this session (plan 5.4)
         worker = self._worker_factory(plan, api_key=api_key, parent=h, latch=self.latch)

@@ -257,7 +257,7 @@ def test_schema_rejected_retries_without_it(monkeypatch):
         sent.append(dict(json["generationConfig"]))
         return _Resp(400) if "responseSchema" in json["generationConfig"] else _gemini('{"action": "wait"}')
 
-    monkeypatch.setattr(action_planner.requests, "post", post)
+    monkeypatch.setattr(action_planner, "_http_post", post)
     out = action_planner._call_gemini_json("s", "u", None, "k", response_schema={"type": "OBJECT"})
     assert out == {"action": "wait"} and "responseSchema" in sent[0] and "responseSchema" not in sent[1]
     assert sent[0]["responseMimeType"] == "application/json"
@@ -270,7 +270,7 @@ def test_truncated_reply_is_reasked_with_more_tokens(monkeypatch):
         budgets.append(json["generationConfig"]["maxOutputTokens"])
         return _gemini('{"action": "cl', "MAX_TOKENS") if len(budgets) == 1 else _gemini('{"action": "wait"}')
 
-    monkeypatch.setattr(action_planner.requests, "post", post)
+    monkeypatch.setattr(action_planner, "_http_post", post)
     assert action_planner._call_gemini_json("s", "u", None, "k", max_tokens=300) == {"action": "wait"}
     assert budgets == [300, 600]
 

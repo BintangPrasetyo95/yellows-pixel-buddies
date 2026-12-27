@@ -121,7 +121,7 @@ class TestActionPlanner(unittest.TestCase):
         os_interop.press_key("esc")
         self.assertFalse(os_interop.is_panic_key_pressed())
 
-    @patch("action_planner.requests.post")
+    @patch("action_planner._http_post")
     def test_secure_api_key_header_and_fast_fail(self, mock_post):
         # 1. Verify header is used instead of query param
         mock_resp = MagicMock()
