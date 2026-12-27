@@ -1763,6 +1763,15 @@ class DesktopActionExecutor:
                 step.status = "running"
                 if on_step_start:
                     on_step_start(step_idx, step)
+                # The settle wait compares with the screen at the moment of the action, not with obs.image: that one is
+                # as old as Gemini's reply. A slow step (focus, Enter, Win) takes it after the input, so what Pink
+                # typed isn't mistaken for the app reacting. An explicit wait gets none: it is never cut short.
+                needs_baseline = step.action_type != "wait"
+                slow = step.wait_s >= 1.0
+                baseline = None
+                if needs_baseline and not slow:
+                    with self.timer.stage("settle"):
+                        baseline = self._grab_monitor(obs)
                 with self.timer.stage("act"):
                     outcome_desc = self._execute_step(
                         step=step,
@@ -1774,6 +1783,9 @@ class DesktopActionExecutor:
                     )
 
                 status = step_outcome_status(outcome_desc)
+                if needs_baseline and slow and status == "executed":
+                    with self.timer.stage("settle"):
+                        baseline = self._grab_monitor(obs)
                 if status == "canceled":
                     # The user said no: end the whole plan. Continuing would let the model route around the refusal
                     # (e.g. type without Enter, then press Enter) (REVIEW C3).
@@ -1812,7 +1824,7 @@ class DesktopActionExecutor:
 
                 # Let the UI react before the next confirmation screenshot
                 with self.timer.stage("settle"):
-                    self._settle(step, obs)
+                    self._settle(step, obs, baseline)
 
             # Reached max_steps without explicit 'done'
             if plan.steps:
@@ -1837,18 +1849,22 @@ class DesktopActionExecutor:
             # Stage names, counts and milliseconds only: never the goal, targets, typed text or window titles.
             log.info("Takeover timing: %s turns=%d outcome=%s", self.timer.summary(), turns, plan.outcome_state)
 
-    def _settle(self, step: ActionStep, obs: Observation) -> None:
+    @staticmethod
+    def _grab_monitor(obs: Observation) -> Optional[Image.Image]:
+        """A fresh raw frame of the monitor ``obs`` was taken on."""
+        (left, top), (width, height) = obs.offset, obs.size   # the same rectangle every time, so sizes match
+        return _grab_settle_frame((left, top, left + width, top + height))
+
+    def _settle(self, step: ActionStep, obs: Observation, baseline: Optional[Image.Image]) -> None:
         """Wait after ``step`` until the screen has changed and stopped moving, at most step.wait_s (0.35..3 s)."""
         def check_abort() -> None:
             os_interop.check_emergency_abort()
             if self._is_aborted:
                 raise os_interop.EmergencyAbortError("Plan aborted by user.")
 
-        (left, top), (width, height) = obs.offset, obs.size   # same rectangle as obs.image, so sizes match
-        bbox = (left, top, left + width, top + height)
         wait_for_settle(
-            grab=lambda: _grab_settle_frame(bbox),
-            baseline=None if step.action_type == "wait" else obs.image,   # an explicit wait is never cut short
+            grab=lambda: self._grab_monitor(obs),
+            baseline=baseline,
             max_wait_s=max(0.35, min(3.0, step.wait_s)),
             stable_for_s=STABLE_FOR_SLOW_S if step.wait_s >= 1.0 else STABLE_FOR_S,
             changed=lambda a, b: compute_visual_diff(a, b)[0] >= 0.15,
